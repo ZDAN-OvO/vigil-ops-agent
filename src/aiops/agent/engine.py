@@ -40,6 +40,7 @@ from aiops.agent.delegation import (
     ReadOnlyGuardMiddleware,
     ReadOnlyViolation,
     build_task_runnable,
+    check_delegation_active,
     delegation_stopped,
     recover_delegations,
 )
@@ -289,6 +290,7 @@ class LangChainInvestigation:
                     configured_timeout=self._settings.model_timeout_seconds,
                     max_retries=self._settings.model_max_retries,
                     subagent=True,
+                    check_batch_active=check_delegation_active,
                 ),
                 FilesystemMiddleware(
                     backend=backend,

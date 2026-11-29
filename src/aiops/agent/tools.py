@@ -28,7 +28,7 @@ from aiops.actions.executor import AutoExecutionError
 from aiops.actions.rollout_undo import ActionError
 from aiops.agent.budget import BudgetExhausted, WriteReserveUnavailable
 from aiops.agent.context import AgentContext
-from aiops.agent.delegation import CURRENT_DELEGATION, delegated_call_id
+from aiops.agent.delegation import CURRENT_DELEGATION, check_delegation_active, delegated_call_id
 from aiops.agent.errors import UngroundedAction
 from aiops.agent.middleware import RunCancelled, cancel_requested
 from aiops.agent.schemas import (
@@ -449,6 +449,7 @@ async def _run_read(
     if ctx.scope is not None and await cancel_requested(ctx):
         raise RunCancelled("任务收到取消请求")
     await ctx.ensure_active()
+    check_delegation_active()
     query_scope = _query_scope(ctx, request)
     try:
         result = await ctx.toolbox.run(_tool_context(ctx), ctx.window, request)
