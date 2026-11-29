@@ -46,6 +46,10 @@ class ReadOnlyViolation(RuntimeError):
     """子 Agent 请求执行非只读工具。"""
 
 
+class DelegationStopped(RuntimeError):
+    """同批已停止，由委派中间件收回，等首个失败原因落账。"""
+
+
 _FATAL_CODES = {
     BudgetExhausted: TerminationCode.BUDGET_EXHAUSTED,
     RunCancelled: TerminationCode.CANCELLED,
@@ -249,6 +253,11 @@ def delegation_stopped() -> bool:
     return runtime is not None and runtime.work.stopped
 
 
+def check_delegation_active() -> None:
+    if CURRENT_DELEGATION.get() is not None and delegation_stopped():
+        raise DelegationStopped
+
+
 class DelegationMiddleware(AgentMiddleware):
     """在工具层接管任务的接收、排队与回执，子图由 Deep Agents 调用。"""
 
@@ -331,6 +340,9 @@ class DelegationMiddleware(AgentMiddleware):
                         ledger, run, content, failure_code="failed" if run.failed else None
                     )
                 return _tool_message(call_id, content, failed=run.failed)
+            except DelegationStopped:
+                # 首个致命原因落账后，仍活动的委派由共享回收收尾。
+                return _tool_message(call_id, _INTERRUPTED)
             except _FATAL as exc:
                 if not runtime.stop_on_failure(run):
                     return _tool_message(call_id, _INTERRUPTED)
@@ -389,6 +401,7 @@ class ReadOnlyGuardMiddleware(AgentMiddleware):
 
         async def execute():
             async with run.tool_lock:
+                check_delegation_active()
                 if run.tools.stopped:
                     return ToolMessage(
                         content="委派已停止。",
@@ -438,11 +451,11 @@ def build_task_runnable(
         runtime = CURRENT_RUNTIME.get()
         async with ctx.ledger() as (ledger, _):
             if runtime is not None and runtime.work.stopped:
-                raise asyncio.CancelledError
+                raise DelegationStopped
             await ledger.mark_delegation_running(run.row.id, datetime.now(UTC))
         await ctx.ensure_active()
         if runtime is not None and runtime.work.stopped:
-            raise asyncio.CancelledError
+            raise DelegationStopped
         token = CURRENT_DELEGATION.set(run.row.id)
         execution_token = CURRENT_EXECUTION.set(run)
         logger.info(
@@ -468,7 +481,7 @@ def build_task_runnable(
             if legacy:
                 await _finish_fatal(ctx, ctx.store, run, exc)
             raise
-        except _INFRASTRUCTURE:
+        except (DelegationStopped, *_INFRASTRUCTURE):
             raise
         except Exception as exc:
             logger.warning("委派调查失败：{}", exc.__class__.__name__)

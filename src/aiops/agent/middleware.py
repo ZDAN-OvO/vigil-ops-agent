@@ -100,12 +100,18 @@ class BudgetMiddleware(AgentMiddleware):
     """模型调用计数、重试与硬截止；每次尝试先扣预算。"""
 
     def __init__(
-        self, *, configured_timeout: float, max_retries: int, subagent: bool = False
+        self,
+        *,
+        configured_timeout: float,
+        max_retries: int,
+        subagent: bool = False,
+        check_batch_active: Callable[[], None] | None = None,
     ) -> None:
         super().__init__()
         self._timeout = configured_timeout
         self._max_retries = max(0, max_retries)
         self._subagent = subagent
+        self._check_batch_active = check_batch_active
 
     async def abefore_model(self, state, runtime):
         ctx: AgentContext = runtime.context
@@ -139,12 +145,17 @@ class BudgetMiddleware(AgentMiddleware):
         last_error: BaseException | None = None
         while attempts <= self._max_retries:
             attempts += 1
+            if self._check_batch_active is not None:
+                self._check_batch_active()
             if await cancel_requested(ctx):
                 raise RunCancelled("任务收到取消请求")
             await ctx.commit_usage(reserve)
             if await cancel_requested(ctx):
                 raise RunCancelled("任务收到取消请求")
             await ctx.ensure_active()
+            # 栅栏等待期间可能收到停批；已经提交的预扣仍然有效。
+            if self._check_batch_active is not None:
+                self._check_batch_active()
             timeout = ctx.budget.model_call_timeout(configured=self._timeout)
             try:
                 async with asyncio.timeout(timeout):

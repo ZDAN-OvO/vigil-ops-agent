@@ -496,3 +496,142 @@ def test_delegated_cache_keeps_original_observation(tmp_path, action_session_ids
             assert (await driver.store.get_task(inv)).used_tool_calls == 1
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("boundary", "expected_usage"),
+    [
+        ("read_after_stop", (3, 0)),
+        ("read_in_fence", (3, 1)),
+        ("skill_in_fence", (3, 1)),
+        ("retry_in_fence", (4, 0)),
+    ],
+)
+def test_fatal_commit_blocks_active_delegation_sends(
+    tmp_path, action_session_ids, monkeypatch, boundary, expected_usage
+):
+    from aiops.agent.context import AgentContext
+    from aiops.agent.delegation import CURRENT_RUNTIME
+    from aiops.agent.skill_reader import SkillFilesystemBackend
+    from aiops.agent.tool_tasks import ToolTasks
+
+    async def run():
+        ready_to_stop = asyncio.Event()
+        fatal_waiting = asyncio.Event()
+        release_fatal = asyncio.Event()
+        active_left = asyncio.Event()
+        reservations = 0
+        active_attempts = 0
+        toolbox = FakeToolbox()
+        opened_files = []
+        original_ledger = AgentContext.ledger
+        original_reserve = AgentContext.commit_usage
+        original_fence = AgentContext.ensure_active
+        original_close = ToolTasks.close
+        original_read = SkillFilesystemBackend.aread
+
+        def is_active_child():
+            execution = CURRENT_EXECUTION.get()
+            return execution is not None and execution.row.objective == "active"
+
+        @asynccontextmanager
+        async def pause_fatal_ledger(ctx):
+            execution = CURRENT_EXECUTION.get()
+            runtime = CURRENT_RUNTIME.get()
+            if (
+                execution is not None
+                and execution.row.objective == "fatal"
+                and runtime.failing_delegation == execution.row.id
+            ):
+                # 暂停在获取事务之前，其他子图仍能通过正常租约检查。
+                fatal_waiting.set()
+                await release_fatal.wait()
+            async with original_ledger(ctx) as tx:
+                yield tx
+
+        async def count_reservations(ctx, operation):
+            nonlocal reservations
+            result = await original_reserve(ctx, operation)
+            if is_active_child():
+                reservations += 1
+            return result
+
+        async def pause_last_fence(ctx):
+            await original_fence(ctx)
+            if is_active_child() and reservations == 2 and boundary != "read_after_stop":
+                ready_to_stop.set()
+                await fatal_waiting.wait()
+
+        async def track_child_exit(tasks):
+            await original_close(tasks)
+            if is_active_child():
+                active_left.set()
+
+        async def track_file_open(backend, path, *args, **kwargs):
+            opened_files.append(path)
+            return await original_read(backend, path, *args, **kwargs)
+
+        async def worker(objective, _messages):
+            nonlocal active_attempts
+            if objective == "fatal":
+                await ready_to_stop.wait()
+                return call("request_action", {}, "forbidden")
+            active_attempts += 1
+            if active_attempts > 1:
+                return AIMessage(content="调查结果")
+            if boundary == "retry_in_fence":
+                raise TimeoutError("模拟瞬态异常")
+            if boundary == "skill_in_fence":
+                return call(
+                    "read_file",
+                    {"file_path": "/hypothesis-driven-investigation/SKILL.md"},
+                    "skill-after-stop",
+                )
+            if boundary == "read_after_stop":
+                ready_to_stop.set()
+                await fatal_waiting.wait()
+            return worker_query("new_query_after_stop")
+
+        monkeypatch.setattr(AgentContext, "ledger", pause_fatal_ledger)
+        monkeypatch.setattr(AgentContext, "commit_usage", count_reservations)
+        monkeypatch.setattr(AgentContext, "ensure_active", pause_last_fence)
+        monkeypatch.setattr(ToolTasks, "close", track_child_exit)
+        monkeypatch.setattr(SkillFilesystemBackend, "aread", track_file_open)
+        async with case(tmp_path, toolbox=toolbox, model_max_retries=1) as (driver, session_id):
+            action_session_ids.append(session_id)
+            driver.model = RoutedModel(
+                responses=[task_batch(("active", "active"), ("fatal", "fatal"))], worker=worker
+            )
+            await enqueue(driver, session_id, "调查")
+            async with driver.claim(session_id) as main, asyncio.timeout(15):
+                task = asyncio.create_task(main.drive())
+                try:
+                    await fatal_waiting.wait()
+                    await active_left.wait()
+                    assert not task.done()
+                    sent = [request.selector for request in toolbox.requests]
+                    opened = list(opened_files)
+                    attempts = active_attempts
+                    release_fatal.set()
+                    done = await task
+                finally:
+                    release_fatal.set()
+                    if not task.done():
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+            assert sent == []
+            assert opened == []
+            assert attempts == 1
+            assert done.result.payload["termination_code"] == "read_only_violation"
+            inv = done.result.payload["investigation_id"]
+            rows = {
+                row.parent_tool_call_id: row for row in await driver.store.list_delegations(inv)
+            }
+            assert rows["fatal"].failure_code == "read_only_violation"
+            assert "request_action" in rows["fatal"].result_summary
+            assert rows["active"].failure_code == "interrupted"
+            assert await driver.store.list_observations(inv) == []
+            usage = await driver.store.get_task(inv)
+            assert (usage.used_model_calls, usage.used_tool_calls) == expected_usage
+
+    asyncio.run(run())

@@ -25,6 +25,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import tool
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from pydantic import BaseModel, ConfigDict, Field
 
 from aiops.agent.delegation import ReadOnlyGuardMiddleware, ReadOnlyViolation
@@ -137,7 +138,8 @@ async def _checkpoint(settings: Settings, model: ChatOpenAI) -> dict[str, Any]:
     if not dsn:
         raise RuntimeError("未配置 VIGIL_DATABASE_URL")
     thread_id = f"gate-{datetime.now(UTC).strftime('%Y%m%d%H%M%S')}"
-    async with AsyncPostgresSaver.from_conn_string(dsn) as saver:
+    serde = JsonPlusSerializer(allowed_msgpack_modules=[GateReport])
+    async with AsyncPostgresSaver.from_conn_string(dsn, serde=serde) as saver:
         await saver.setup()
         graph = create_agent(
             model,
@@ -157,12 +159,15 @@ async def _checkpoint(settings: Settings, model: ChatOpenAI) -> dict[str, Any]:
         )
         state = await graph.aget_state(config)
         messages = state.values.get("messages") or []
+        structured = state.values.get("structured_response")
     if not messages:
         raise RuntimeError("checkpoint 里读不到消息")
+    if not isinstance(structured, GateReport):
+        raise RuntimeError("checkpoint 里读不到结构化终态")
     return {
         "thread_id": thread_id,
         "messages": len(messages),
-        "has_structured_response": bool(state.values.get("structured_response")),
+        "has_structured_response": True,
     }
 
 

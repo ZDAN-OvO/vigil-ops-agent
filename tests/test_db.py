@@ -811,20 +811,30 @@ def test_delegation_terminal_replay_and_observation_scope(isolated_serve_dsn):
                 await store.get_delegation_by_parent_call(current.id, ids["tool_call"]) == completed
             )
 
+            await store.record_delegation_model(source.id, "gateway-proved")
+            await store.record_delegation_model(source.id, " ")
+            [pending] = [
+                row for row in await store.list_delegations(current.id) if row.id == source.id
+            ]
+            assert pending.status is DelegationStatus.PENDING
+            assert pending.model == "gateway-proved"
             await store.finish_delegation(
                 source.id,
                 status=DelegationStatus.FAILED,
+                model="configured-alias",
                 failure_code="interrupted",
                 tool_result="中断回执",
                 **finished,
             )
             await store.finish_delegation(source.id, status=DelegationStatus.SUCCEEDED, **finished)
+            await store.record_delegation_model(source.id, "late-model")
             [failed] = [
                 row for row in await store.list_delegations(current.id) if row.id == source.id
             ]
             assert failed.status is DelegationStatus.FAILED
             assert failed.failure_code == "interrupted"
             assert failed.tool_result == "中断回执"
+            assert failed.model == "gateway-proved"
 
     run(scenario())
 

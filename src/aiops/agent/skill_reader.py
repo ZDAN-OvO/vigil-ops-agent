@@ -15,7 +15,7 @@ from deepagents.backends.utils import file_data_to_string, slice_read_response, 
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import ToolMessage
 
-from aiops.agent.delegation import CURRENT_DELEGATION
+from aiops.agent.delegation import CURRENT_DELEGATION, DelegationStopped, check_delegation_active
 from aiops.agent.middleware import RunCancelled, cancel_requested
 from aiops.agent.tools import _finish_request, _prepare_request
 from aiops.contracts import SkillTrigger, ToolRequestState
@@ -98,34 +98,38 @@ class SkillReadMiddleware(AgentMiddleware):
                 raise RunCancelled("任务收到取消请求")
             args = request.tool_call.get("args") or {}
             ctx, call_id, cached = await _prepare_request(request.runtime, "read_file", args)
+            reply_id = str(request.runtime.tool_call_id or "")
             if cached is not None:
                 try:
                     payload = json.loads(cached)
                     if isinstance(payload, dict) and payload.get("type") == "tool":
-                        return ToolMessage.model_validate(payload)
+                        return ToolMessage.model_validate(payload).model_copy(
+                            update={"tool_call_id": reply_id}
+                        )
                 except ValueError:
                     pass
                 return ToolMessage(
-                    content=cached, name="read_file", tool_call_id=call_id, status="error"
+                    content=cached, name="read_file", tool_call_id=reply_id, status="error"
                 )
             spec = self._match(args.get("file_path")) if ctx.scope is not None else None
             capture = _SkillRead(validate_path(args["file_path"])) if spec is not None else None
             token = _skill_read.set(capture)
             try:
                 await ctx.ensure_active()
+                check_delegation_active()
                 async with asyncio.timeout(
                     ctx.budget.read_tool_timeout(configured=ctx.tool_timeout_seconds)
                 ):
                     result = await handler(request)
                 if not isinstance(result, ToolMessage):
                     raise TypeError("Skill 文件读取未返回工具消息")
-            except LeaseLost:
+            except (LeaseLost, DelegationStopped):
                 raise
             except Exception as exc:  # noqa: BLE001 - 保存失败结果，重放时不重新打开文件
                 result = ToolMessage(
                     content=f"Skill 文件读取失败：{exc.__class__.__name__}",
                     name="read_file",
-                    tool_call_id=call_id,
+                    tool_call_id=reply_id,
                     status="error",
                 )
             finally:

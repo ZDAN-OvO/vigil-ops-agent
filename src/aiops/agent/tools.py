@@ -28,7 +28,7 @@ from aiops.actions.executor import AutoExecutionError
 from aiops.actions.rollout_undo import ActionError
 from aiops.agent.budget import BudgetExhausted, WriteReserveUnavailable
 from aiops.agent.context import AgentContext
-from aiops.agent.delegation import CURRENT_DELEGATION, delegated_call_id
+from aiops.agent.delegation import CURRENT_DELEGATION, check_delegation_active, delegated_call_id
 from aiops.agent.errors import UngroundedAction
 from aiops.agent.middleware import RunCancelled, cancel_requested
 from aiops.agent.schemas import (
@@ -191,7 +191,7 @@ async def _prepare_request(
     call_id = str(runtime.tool_call_id or "")
     if not call_id:
         return ctx, "", _error("missing_tool_call_id", "工具调用缺少 ID，不能登记请求")
-    if delegation_id := CURRENT_DELEGATION.get():
+    if ctx.scope is not None and (delegation_id := CURRENT_DELEGATION.get()):
         call_id = delegated_call_id(delegation_id, call_id)
     existing = await ctx.store.get_tool_request(ctx.investigation_id, call_id)
     if existing is not None:
@@ -412,7 +412,9 @@ async def _run_read(
     ctx = runtime.context
     raw_id = str(runtime.tool_call_id or "")
     delegation_id = CURRENT_DELEGATION.get()
-    ledger_id = delegated_call_id(delegation_id, raw_id) if delegation_id else raw_id
+    ledger_id = raw_id
+    if ctx.scope is not None and delegation_id:
+        ledger_id = delegated_call_id(delegation_id, raw_id)
     repeated = await _find_repeated_request(ctx, tool_name, request, ledger_id)
     if (
         repeated is not None
@@ -449,6 +451,7 @@ async def _run_read(
     if ctx.scope is not None and await cancel_requested(ctx):
         raise RunCancelled("任务收到取消请求")
     await ctx.ensure_active()
+    check_delegation_active()
     query_scope = _query_scope(ctx, request)
     try:
         result = await ctx.toolbox.run(_tool_context(ctx), ctx.window, request)

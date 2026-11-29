@@ -40,6 +40,7 @@ from aiops.agent.delegation import (
     ReadOnlyGuardMiddleware,
     ReadOnlyViolation,
     build_task_runnable,
+    check_delegation_active,
     delegation_stopped,
     recover_delegations,
 )
@@ -117,6 +118,8 @@ READ_ONLY_TOOLS = select_tools(build_registry(), read_only=True)
 SUBAGENT_PROMPT = """你是主调查 Agent 委派的只读调查员。
 
 只做取证和分析：查询指标、Kubernetes 资源、日志与 runbook，返回可引用的发现。
+只核对委派的问题。先查最能区分假设的信号，取得能回答问题的证据后立即返回。
+和主调查共享预算。优先复用已有观测，查询失败时换一个更直接的信号或说明缺失。
 不要提出或执行任何写操作，不要修改假设或证据关系；这些属于主 Agent。
 最终回复要列出关键观测、它们支持或反驳什么，以及仍未知的部分。
 """
@@ -287,6 +290,7 @@ class LangChainInvestigation:
                     configured_timeout=self._settings.model_timeout_seconds,
                     max_retries=self._settings.model_max_retries,
                     subagent=True,
+                    check_batch_active=check_delegation_active,
                 ),
                 FilesystemMiddleware(
                     backend=backend,
