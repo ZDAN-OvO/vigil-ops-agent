@@ -25,6 +25,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import tool
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from pydantic import BaseModel, ConfigDict, Field
 
 from aiops.agent.delegation import ReadOnlyGuardMiddleware, ReadOnlyViolation
@@ -71,28 +72,32 @@ def _model(settings: Settings) -> ChatOpenAI:
 
 async def _tool_calling(model: ChatOpenAI) -> dict[str, Any]:
     bound = model.bind_tools([echo_probe])
-    reply = await bound.ainvoke(
-        [HumanMessage("调用 echo_probe，参数 text=magnet-ok。只调用工具，不要解释。")]
+    request = HumanMessage(
+        "先调用一次 echo_probe，参数 text=magnet-ok。"
+        "收到工具结果后，在最终回答中复述结果并结束，不要再次调用工具。"
     )
+    reply = await bound.ainvoke([request])
     calls = getattr(reply, "tool_calls", None) or []
-    if not calls:
-        raise RuntimeError(f"网关没有返回 tool_calls：{reply!r}")
+    if len(calls) != 1:
+        raise RuntimeError(f"预期一次 probe 调用，实际收到 {len(calls)} 次")
     if calls[0]["name"] != "echo_probe":
         raise RuntimeError(f"工具名不符：{calls[0]['name']}")
+    if calls[0]["args"] != {"text": "magnet-ok"}:
+        raise RuntimeError("probe 参数与请求不符")
     tool_message = ToolMessage(
         content=str(echo_probe.invoke(calls[0]["args"])),
         tool_call_id=calls[0]["id"],
     )
     final = await bound.ainvoke(
         [
-            HumanMessage("调用 echo_probe，参数 text=magnet-ok。只调用工具，不要解释。"),
+            request,
             AIMessage(content=reply.content or "", tool_calls=calls),
             tool_message,
         ]
     )
     text = str(final.content or "")
-    if not text.strip():
-        raise RuntimeError("ToolMessage 往返后没有终态内容")
+    if final.tool_calls or "magnet-ok" not in text:
+        raise RuntimeError("ToolMessage 往返后没有复述结果并结束")
     return {
         "tool": calls[0]["name"],
         "arguments": calls[0]["args"],
@@ -133,7 +138,8 @@ async def _checkpoint(settings: Settings, model: ChatOpenAI) -> dict[str, Any]:
     if not dsn:
         raise RuntimeError("未配置 VIGIL_DATABASE_URL")
     thread_id = f"gate-{datetime.now(UTC).strftime('%Y%m%d%H%M%S')}"
-    async with AsyncPostgresSaver.from_conn_string(dsn) as saver:
+    serde = JsonPlusSerializer(allowed_msgpack_modules=[GateReport])
+    async with AsyncPostgresSaver.from_conn_string(dsn, serde=serde) as saver:
         await saver.setup()
         graph = create_agent(
             model,
@@ -153,12 +159,15 @@ async def _checkpoint(settings: Settings, model: ChatOpenAI) -> dict[str, Any]:
         )
         state = await graph.aget_state(config)
         messages = state.values.get("messages") or []
+        structured = state.values.get("structured_response")
     if not messages:
         raise RuntimeError("checkpoint 里读不到消息")
+    if not isinstance(structured, GateReport):
+        raise RuntimeError("checkpoint 里读不到结构化终态")
     return {
         "thread_id": thread_id,
         "messages": len(messages),
-        "has_structured_response": bool(state.values.get("structured_response")),
+        "has_structured_response": True,
     }
 
 

@@ -50,6 +50,8 @@ CONVERSATION_PROMPT = (
     + USAGE_GUIDE
     + """
 简单的状态查询先取所需观测，再用普通中文回答。告警、故障排查和卡片处置才适用下面的故障调查规则。
+故障有多条互不依赖、能快速区分假设的取证路径时，考虑用 task 同批核对。每项写清一个问题、要查的
+对象或信号，以及取得什么证据即可返回。给主调查留出汇总证据和提交报告的额度。
 历史观测和旁路问答带采集时间，只能用作背景。问当前集群状态时必须重新查证。
 对话文字不是批准、拒绝、证据或修改卡片参数的渠道。
 
@@ -78,8 +80,10 @@ TOOL_GUIDE = """可用工具：
 - assess_evidence(links, hypothesis_updates)：把 observation 关联到假设（supporting/refuting/
   neutral），并写依据；动作依据必须先在这里标成 supporting。
 - request_action(...)：提交受控动作；会经过规则判定、必要时人工审批，并返回结构化反馈。
-- task(description, subagent_type)：把边界明确的只读调查交给子 Agent；同一调查同时只运行
-  一个，子 Agent 共享预算且不能写操作。它返回的发现需要你自己转述并引用。
+- task(description, subagent_type)：按需委派只读取证。每项只核对一个能区分假设的问题，
+  写明要查的对象或信号，以及在哪条证据出现后返回。多个独立委派放在同一条只含 task 的回复。
+  子 Agent 与主调查共享预算。委派前给证据关联和最终报告留出额度，收到结果后先汇总证据，
+  只对影响结论的缺口补查。子 Agent 返回的发现需要你自己转述并引用。
 selector 是 Kubernetes 标签选择器（如 app=frontend）；留空表示命名空间内全部对象。
 runbook 的 id 只能引用本次实际返回的条目。
 """

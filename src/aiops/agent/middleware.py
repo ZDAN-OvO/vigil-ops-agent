@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
 
@@ -22,11 +23,12 @@ from openai import (
     PermissionDeniedError,
     RateLimitError,
 )
+from psycopg import Error as DatabaseError
 
 from aiops.agent.budget import BudgetExhausted
 from aiops.agent.context import AgentContext
 from aiops.sessions.checkpoint import PUBLIC_EVENTS_CHANNEL
-from aiops.sessions.models import LeaseLost
+from aiops.sessions.models import LeaseLost, SessionClosed
 from aiops.sessions.projection import project_text
 
 RETRYABLE_STATUS = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
@@ -97,24 +99,32 @@ def public_model_text(message: AIMessage) -> str:
 class BudgetMiddleware(AgentMiddleware):
     """模型调用计数、重试与硬截止；每次尝试先扣预算。"""
 
-    def __init__(self, *, configured_timeout: float, max_retries: int) -> None:
+    def __init__(
+        self,
+        *,
+        configured_timeout: float,
+        max_retries: int,
+        subagent: bool = False,
+        check_batch_active: Callable[[], None] | None = None,
+    ) -> None:
         super().__init__()
         self._timeout = configured_timeout
         self._max_retries = max(0, max_retries)
+        self._subagent = subagent
+        self._check_batch_active = check_batch_active
 
     async def abefore_model(self, state, runtime):
         ctx: AgentContext = runtime.context
         if await cancel_requested(ctx):
             raise RunCancelled("任务收到取消请求")
-        if ctx.budget.no_progress_rounds >= 3:
+        if not self._subagent and ctx.budget.no_progress_rounds >= 3:
             raise NoProgress("连续三个模型轮次没有新进展")
-        ctx.budget.check_model_budget()
         return None
 
     async def awrap_model_call(self, request: ModelRequest, handler):  # noqa: ANN001
         ctx: AgentContext = request.runtime.context
         remaining_tools = ctx.budget.remaining()["tool_calls"]
-        if not ctx.progress.budget_nudged and remaining_tools <= 6:
+        if not self._subagent and not ctx.progress.budget_nudged and remaining_tools <= 6:
             ctx.progress.budget_nudged = True
             base = request.system_message.content if request.system_message else ""
             request = request.override(
@@ -127,12 +137,25 @@ class BudgetMiddleware(AgentMiddleware):
                     )
                 )
             )
+
+        async def reserve(ledger, _tx):
+            await ctx.budget.spend_model_call(ledger=ledger)
+
         attempts = 0
         last_error: BaseException | None = None
         while attempts <= self._max_retries:
             attempts += 1
-            await ctx.budget.spend_model_call()
+            if self._check_batch_active is not None:
+                self._check_batch_active()
+            if await cancel_requested(ctx):
+                raise RunCancelled("任务收到取消请求")
+            await ctx.commit_usage(reserve)
+            if await cancel_requested(ctx):
+                raise RunCancelled("任务收到取消请求")
             await ctx.ensure_active()
+            # 栅栏等待期间可能收到停批；已经提交的预扣仍然有效。
+            if self._check_batch_active is not None:
+                self._check_batch_active()
             timeout = ctx.budget.model_call_timeout(configured=self._timeout)
             try:
                 async with asyncio.timeout(timeout):
@@ -157,11 +180,11 @@ class BudgetMiddleware(AgentMiddleware):
                         ],
                     )
                 return response
-            except (BudgetExhausted, LeaseLost):
+            except (BudgetExhausted, RunCancelled, LeaseLost, SessionClosed, DatabaseError):
                 raise
             except Exception as exc:  # noqa: BLE001 - 只对可重试的瞬态错误重试
                 if not _retryable(exc):
-                    logger.warning("模型调用失败且不可重试：{} {}", exc.__class__.__name__, exc)
+                    logger.warning("模型调用失败且不可重试：{}", exc.__class__.__name__)
                     raise ModelFailure(
                         "model_request_failed",
                         f"模型调用失败且不可重试：{exc.__class__.__name__}",
@@ -170,8 +193,6 @@ class BudgetMiddleware(AgentMiddleware):
                 logger.warning("模型调用第 {} 次失败：{}", attempts, exc.__class__.__name__)
                 if attempts > self._max_retries:
                     break
-                # 重试前先扣下一条预算；扣不动就直接结束。
-                ctx.budget.check_model_budget()
                 await asyncio.sleep(min(8.0, 0.5 * 2 ** (attempts - 1)))
         reason = last_error.__class__.__name__ if last_error else "unknown"
         raise ModelFailure(
@@ -211,13 +232,24 @@ class ProgressMiddleware(AgentMiddleware):
 class ActionBatchMiddleware(AgentMiddleware):
     """一个响应不得混合写动作与其他工具；混用整批不执行。"""
 
+    def __init__(self, *, is_stopped: Callable[[], bool] | None = None) -> None:
+        super().__init__()
+        self._is_stopped = is_stopped
+
     async def awrap_tool_call(self, request, handler):  # noqa: ANN001
         ctx: AgentContext = request.runtime.context
-        if await cancel_requested(ctx):
-            raise RunCancelled("任务收到取消请求")
         tool_call = request.tool_call
         batch = _batch_tool_calls(request.state)
         names = [item.get("name") for item in batch]
+        if (
+            ctx.scope is not None
+            and ctx.scope.turn.lane == "main"
+            and batch
+            and all(name == "task" for name in names)
+        ):
+            return await handler(request)
+        if await cancel_requested(ctx):
+            raise RunCancelled("任务收到取消请求")
         if "request_action" in names:
             if len(batch) > 1:
                 return ToolMessage(
@@ -244,6 +276,13 @@ class ActionBatchMiddleware(AgentMiddleware):
                 )
         # 串行执行：同批工具按批内顺序进入，避免并行取证改变观测顺序。
         async with ctx.progress.tool_lock:
+            if self._is_stopped is not None and self._is_stopped():
+                return ToolMessage(
+                    content="本批工具已停止。",
+                    name=tool_call["name"],
+                    tool_call_id=tool_call["id"],
+                    status="error",
+                )
             await ctx.ensure_active()
             return await handler(request)
 

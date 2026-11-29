@@ -16,7 +16,6 @@ from langgraph.checkpoint.memory import InMemorySaver
 from psycopg.pq import ExecStatus
 from psycopg.rows import dict_row
 
-from aiops.agent.delegation import CURRENT_CONTEXT, DelegationFailure, build_task_runnable
 from aiops.agent.engine import LangChainInvestigation
 from aiops.agent.tools import _query, _run_read
 from aiops.contracts import (
@@ -58,7 +57,7 @@ class CountPool:
         yield SimpleNamespace(execute=execute)
 
 
-def runtime_case(tmp_path, responses):
+def runtime_case(tmp_path, responses, **config):
     now = datetime.now(UTC)
     store = AsyncMock(spec=Store)
     store.get_task.return_value = InvestigationTask(
@@ -100,7 +99,7 @@ def runtime_case(tmp_path, responses):
     store.finish_tool_request.side_effect = finish_request
     store.update_task_usage.side_effect = update_usage
     runtime = LangChainInvestigation(
-        settings=settings(skills_dir=tmp_path / "skills"),
+        settings=settings(skills_dir=tmp_path / "skills", **config),
         store=store,
         dsn="unused",
         incident=SimpleNamespace(
@@ -253,24 +252,30 @@ def test_failed_delegation_count_uses_dict_row(count):
     assert pool.queries[0][1] == ("inv1", "failed")
 
 
-def test_ordinary_delegation_failure_counts_and_stops_on_second(tmp_path):
+def test_ordinary_delegation_failures_allow_main_report(tmp_path):
+    def fail(_messages):
+        raise RuntimeError("内部错误 token=secret")
+
+    tasks = [
+        call("task", {"description": f"调查 {i}", "subagent_type": "general-purpose"}, f"task-{i}")
+        for i in range(2)
+    ]
+
     async def run():
-        runtime, store, rows, catalog = runtime_case(tmp_path, [])
-        pool = CountPool(lambda: sum(row.status is DelegationStatus.FAILED for row in rows))
-        store.count_failed_delegations.side_effect = Store(pool).count_failed_delegations
+        runtime, _, rows, catalog = runtime_case(
+            tmp_path,
+            [tasks[0], fail, tasks[1], fail, report_call(confirmed=False, conclusion="报告")],
+        )
         _, ctx = await runtime._open_context()
-        app = SimpleNamespace(ainvoke=AsyncMock(side_effect=RuntimeError("ordinary failure")))
-        runnable = build_task_runnable(app, catalog=catalog)
-        token = CURRENT_CONTEXT.set(ctx)
-        try:
-            first = await runnable.ainvoke({"messages": [HumanMessage(content="调查")]})
-            assert "已记录失败" in first["messages"][-1].content
-            with pytest.raises(DelegationFailure, match="2 次"):
-                await runnable.ainvoke({"messages": [HumanMessage(content="再调查")]})
-        finally:
-            CURRENT_CONTEXT.reset(token)
+        result = await runtime._invoke(
+            runtime._build_graph(InMemorySaver(), catalog),
+            {"messages": [HumanMessage(content="调查")]},
+            ctx,
+        )
+        assert result["structured_response"].conclusion == "报告"
         assert len(rows) == 2
         assert all(row.status is DelegationStatus.FAILED for row in rows)
+        assert all("secret" not in row.tool_result for row in rows)
 
     asyncio.run(run())
 

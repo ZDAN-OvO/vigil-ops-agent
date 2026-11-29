@@ -1562,6 +1562,20 @@ class Store:
             if cursor.rowcount != 1:
                 raise ValueError(f"已结束的委派不能开始执行：{delegation_id}")
 
+    async def record_delegation_model(self, delegation_id: str, model: str) -> None:
+        """单独提交网关证实的模型，供终态前的接管读取。"""
+        model = model.strip()
+        if not model:
+            return
+        async with self._ledger_connection(reference=("delegations", delegation_id)) as conn:
+            await conn.execute(
+                """
+                UPDATE delegations SET model = %s
+                 WHERE id = %s AND status IN ('pending', 'running')
+                """,
+                (model, delegation_id),
+            )
+
     async def finish_delegation(
         self,
         delegation_id: str,
@@ -1589,11 +1603,12 @@ class Store:
             await self._require_delegation_observations(
                 conn, row["investigation_id"], observation_ids
             )
+            # 优先保留运行时已提交的模型，收尾参数只补齐旧路径的空值。
             await conn.execute(
                 """
                 UPDATE delegations
                    SET status = %s, result_summary = %s, skills = %s, finished_at = %s,
-                       model = %s, failure_code = %s, tool_result = %s,
+                       model = COALESCE(model, %s), failure_code = %s, tool_result = %s,
                        observation_ids = COALESCE(%s, observation_ids)
                  WHERE id = %s
                 """,
@@ -1602,7 +1617,7 @@ class Store:
                     result_summary[:2000],
                     list(skills),
                     finished_at,
-                    model,
+                    (model or "").strip() or None,
                     failure_code,
                     tool_result,
                     list(observation_ids) if observation_ids is not None else None,

@@ -29,6 +29,8 @@ uv pip install --python /path/to/vigil-env/bin/python dist/vigil_aiops-0.1.0-py3
 | `VIGIL_KUBECONFIG`、`VIGIL_KUBE_CONTEXT` | 实验集群的 kubeconfig 和 context |
 | `VIGIL_CLUSTER`、`VIGIL_NAMESPACE` | 调查范围与记录身份 |
 | `VIGIL_MODEL_BASE_URL`、`VIGIL_MODEL_NAME` | OpenAI 兼容网关地址和已启用的模型 ID |
+| `VIGIL_SUBAGENT_MODEL_NAME` | 只读委派使用的模型 ID，留空时复用主模型 |
+| `VIGIL_DELEGATION_MAX_TOTAL`、`VIGIL_DELEGATION_MAX_CONCURRENT` | 每次调查的委派总数和同批并发上限。默认分别为 8 和 4，均为正整数 |
 | `VIGIL_PROMETHEUS_URL`、`VIGIL_ALERTMANAGER_URL` | 默认 `http://127.0.0.1:9090` 与 `http://127.0.0.1:9093` |
 | `VIGIL_WEB_PORT` | 本机网页端口，默认 8090 |
 | `VIGIL_WEB_URL` | 可选。与本机网页源相同，例如 `http://127.0.0.1:8090`，用于生成卡片链接 |

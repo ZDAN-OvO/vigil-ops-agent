@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -33,10 +34,15 @@ from aiops.agent.budget import BudgetExhausted, BudgetLedger
 from aiops.agent.context import AgentContext, Progress
 from aiops.agent.delegation import (
     CURRENT_CONTEXT,
-    DelegationFailure,
+    CURRENT_RUNTIME,
+    DelegationMiddleware,
+    DelegationRuntime,
     ReadOnlyGuardMiddleware,
     ReadOnlyViolation,
     build_task_runnable,
+    check_delegation_active,
+    delegation_stopped,
+    recover_delegations,
 )
 from aiops.agent.dialogue import DialogueMiddleware, events, input_message, paused_history
 from aiops.agent.errors import UngroundedAction
@@ -51,6 +57,7 @@ from aiops.agent.middleware import (
     RunCancelled,
     public_model_text,
 )
+from aiops.agent.model_origin import GatewayChatOpenAI
 from aiops.agent.prompts import (
     CONVERSATION_PROMPT,
     SIDE_PROMPT,
@@ -86,7 +93,7 @@ from aiops.contracts import (
 )
 from aiops.db import Store
 from aiops.investigation.toolbox import ToolboxProtocol
-from aiops.report import Report, delegation_payloads
+from aiops.report import Report, delegation_payloads, public_delegation_payloads
 from aiops.sessions.checkpoint import (
     INPUT_IDS_CHANNEL,
     PUBLIC_EVENTS_CHANNEL,
@@ -111,6 +118,8 @@ READ_ONLY_TOOLS = select_tools(build_registry(), read_only=True)
 SUBAGENT_PROMPT = """你是主调查 Agent 委派的只读调查员。
 
 只做取证和分析：查询指标、Kubernetes 资源、日志与 runbook，返回可引用的发现。
+只核对委派的问题。先查最能区分假设的信号，取得能回答问题的证据后立即返回。
+和主调查共享预算。优先复用已有观测，查询失败时换一个更直接的信号或说明缺失。
 不要提出或执行任何写操作，不要修改假设或证据关系；这些属于主 Agent。
 最终回复要列出关键观测、它们支持或反驳什么，以及仍未知的部分。
 """
@@ -134,7 +143,7 @@ class TaskNotResumable(RuntimeError):
     pass
 
 
-class _ConversationChatOpenAI(ChatOpenAI):
+class _ConversationChatOpenAI(GatewayChatOpenAI):
     """允许会话直接回答，同时暴露 ToolStrategy 的报告工具。"""
 
     def bind_tools(self, tools, *, tool_choice=None, **kwargs):
@@ -171,6 +180,10 @@ class LangChainInvestigation:
         self._executor = executor
         self._runtime_path = runtime_path or settings.runtime_path
         self._model = model or self._build_model(settings)
+        subagent_name = (settings.subagent_model_name or "").strip()
+        self._subagent_model = (
+            self.build_model(settings, model_name=subagent_name) if subagent_name else None
+        )
         self._guard = ReportErrorGuard()
         self._lease_owner = f"agent-{uuid.uuid4().hex[:10]}"
         configure_tracing(settings)
@@ -183,15 +196,18 @@ class LangChainInvestigation:
         )
 
     @staticmethod
-    def build_model(settings: Settings, *, dialog: bool = False) -> ChatOpenAI:
+    def build_model(
+        settings: Settings, *, dialog: bool = False, model_name: str | None = None
+    ) -> ChatOpenAI:
         api_key = (
             settings.model_api_key.get_secret_value().strip()
             if settings.model_api_key is not None
             else ""
         )
-        model = _ConversationChatOpenAI if dialog else ChatOpenAI
+        model = _ConversationChatOpenAI if dialog else GatewayChatOpenAI
         return model(
-            model=settings.model_name or "",
+            model=model_name or settings.model_name or "",
+            disable_streaming=True,
             base_url=settings.model_base_url,
             # 本地网关不校验密钥；OpenAI SDK 仍要求非空字符串。
             api_key=api_key or "sk-vigil-local-no-auth",
@@ -264,7 +280,7 @@ class LangChainInvestigation:
             raise ReadOnlyViolation(f"子 Agent 工具越界：{leaked or ['request_action']}")
         backend = self._skill_backend()
         return create_agent(
-            self._model,
+            self._subagent_model or self._model,
             tools=READ_ONLY_TOOLS,
             system_prompt=SUBAGENT_PROMPT,
             middleware=[
@@ -273,6 +289,8 @@ class LangChainInvestigation:
                 BudgetMiddleware(
                     configured_timeout=self._settings.model_timeout_seconds,
                     max_retries=self._settings.model_max_retries,
+                    subagent=True,
+                    check_batch_active=check_delegation_active,
                 ),
                 FilesystemMiddleware(
                     backend=backend,
@@ -335,7 +353,8 @@ class LangChainInvestigation:
                     if side
                     else []
                 ),
-                ActionBatchMiddleware(),
+                ActionBatchMiddleware(is_stopped=delegation_stopped),
+                *([DelegationMiddleware()] if self._scope is not None and not side else []),
                 SkillReadMiddleware(catalog),
                 BudgetMiddleware(
                     configured_timeout=self._settings.model_timeout_seconds,
@@ -387,7 +406,13 @@ class LangChainInvestigation:
         await self._store.set_investigation_skills(self._investigation_id, list(existing.values()))
 
     async def _read_only_abort(self, context: AgentContext, exc: Exception) -> Report:
-        await self._store.append_audit(
+        detail = context.scope.project_text(str(exc)) if context.scope else str(exc)
+        if context.scope is None:
+            await self._audit_read_only_violation(self._store, detail)
+        return await self._abort(context, TerminationCode.READ_ONLY_VIOLATION, detail)
+
+    async def _audit_read_only_violation(self, ledger: Store, detail: str) -> None:
+        await ledger.append_audit(
             [
                 AuditEvent(
                     id=f"audit-{uuid.uuid4().hex[:12]}",
@@ -395,11 +420,10 @@ class LangChainInvestigation:
                     actor="agent-runtime",
                     event="delegation.read_only_violation",
                     occurred_at=datetime.now(UTC),
-                    payload={"detail": str(exc)[:500]},
+                    payload={"detail": detail[:500]},
                 )
             ]
         )
-        return await self._abort(context, TerminationCode.READ_ONLY_VIOLATION, str(exc))
 
     async def _acquire_lease(self, task: InvestigationTask, *, resuming: bool) -> None:
         if not await self._store.acquire_task_lease(
@@ -517,6 +541,9 @@ class LangChainInvestigation:
         if scope is None:
             raise ValueError("缺少会话运行范围")
         task, context = await self._open_context()
+        if scope.turn.lane == "main" and (failure := await recover_delegations(context)):
+            await self._invoke(None, None, context, recovered_failure=failure)
+            return context.progress.result_event, None
         if task.cancel_requested_at is not None:
             await self._abort(context, TerminationCode.CANCELLED, "任务收到取消请求")
             return context.progress.result_event, None
@@ -702,15 +729,45 @@ class LangChainInvestigation:
             if isinstance(result, Report):
                 return context.progress.result_event, None
 
-    async def _invoke(self, graph, payload, context: AgentContext) -> dict[str, Any] | Report:
-        """执行一次图调用；把运行故障改写成确定性终态，不伪装成调查结论。"""
+    async def _invoke(
+        self, graph, payload, context: AgentContext, *, recovered_failure: Exception | None = None
+    ) -> dict[str, Any] | Report:
+        """执行一次图调用，在转换终态前等待同批委派退出。"""
         token = CURRENT_CONTEXT.set(context)
+        runtime = (
+            DelegationRuntime(
+                self._settings.delegation_max_total, self._settings.delegation_max_concurrent
+            )
+            if self._scope is not None and self._scope.turn.lane == "main"
+            else None
+        )
+        runtime_token = CURRENT_RUNTIME.set(runtime)
         try:
-            if self._scope is not None:
-                return await graph.ainvoke(
-                    payload, self._config(), context=context, durability="sync"
-                )
-            return await graph.ainvoke(payload, self._config(), context=context)
+            try:
+                try:
+                    if recovered_failure is not None:
+                        raise recovered_failure
+                    if self._scope is not None:
+                        return await graph.ainvoke(
+                            payload, self._config(), context=context, durability="sync"
+                        )
+                    return await graph.ainvoke(payload, self._config(), context=context)
+                finally:
+                    if runtime is not None:
+                        await runtime.close()
+            except (LeaseLost, SessionClosed, DatabaseError, AwaitingActionReceipt):
+                raise
+            except asyncio.CancelledError:
+                if runtime is not None:
+                    try:
+                        await recover_delegations(context, runtime.executions)
+                    except (LeaseLost, SessionClosed):
+                        pass
+                raise
+            except Exception:
+                if runtime is not None:
+                    await recover_delegations(context, runtime.executions)
+                raise
         except (LeaseLost, SessionClosed, DatabaseError, AwaitingActionReceipt):
             if self._scope is not None:
                 raise
@@ -797,8 +854,6 @@ class LangChainInvestigation:
                     detail=f"模型收尾失败：{exc}",
                 )
             return await self._abort(context, TerminationCode.MODEL_FAILURE, str(exc))
-        except DelegationFailure as exc:
-            return await self._abort(context, TerminationCode.DELEGATION_FAILED, str(exc))
         except ReadOnlyViolation as exc:
             return await self._read_only_abort(context, exc)
         except UngroundedAction as exc:
@@ -831,6 +886,7 @@ class LangChainInvestigation:
                 f"运行时异常：{exc.__class__.__name__}",
             )
         finally:
+            CURRENT_RUNTIME.reset(runtime_token)
             CURRENT_CONTEXT.reset(token)
 
     async def _finish_graph(self, graph, result: dict[str, Any], context: AgentContext) -> Report:
@@ -1065,7 +1121,7 @@ class LangChainInvestigation:
             first = await self._scope.sessions.get_input(self._scope.turn.first_input_id)
             if first is not None:
                 side_question = self._scope.project_text(first.text)
-        async with context.ledger() as (ledger, tx):
+        async with context.budget.lock, context.ledger() as (ledger, tx):
             if tx is not None or status is not InvestigationStatus.ABORTED:
                 await context.budget.pause(ledger=ledger)
             await ledger.set_investigation_status(
@@ -1083,6 +1139,8 @@ class LangChainInvestigation:
             )
             await self._audit(status, outcome, code, detail, ledger=ledger)
             if tx is not None:
+                if code is TerminationCode.READ_ONLY_VIOLATION:
+                    await self._audit_read_only_violation(ledger, detail)
                 exit_code = (
                     4
                     if code is TerminationCode.BUDGET_EXHAUSTED
@@ -1108,6 +1166,18 @@ class LangChainInvestigation:
                     "termination_code": code.value,
                     "lane": tx.turn.lane,
                 }
+                if tx.turn.lane == "main":
+                    delegations = await ledger.list_delegations(self._investigation_id)
+                    if delegations:
+                        observations = await ledger.list_observations(self._investigation_id)
+                        public = public_delegation_payloads(delegations, observations)
+                        project = self._scope.project_text
+                        for item in public:
+                            item["objective"] = project(item["objective"])
+                            if item["model"] is not None:
+                                item["model"] = project(item["model"])
+                            item["skills"] = [project(name) for name in item["skills"]]
+                        result["delegations"] = public
                 if tx.turn.lane == "side" and exit_code != 1:
                     result["side_question"] = side_question
                     # 旁路开始时的待审批先于预算退出；真实的预算终止仍可从代码读取。

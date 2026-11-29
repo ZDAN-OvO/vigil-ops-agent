@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -48,6 +49,7 @@ class BudgetLedger:
     used_model_calls: int = 0
     used_tool_calls: int = 0
     no_progress_rounds: int = 0
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
 
     @classmethod
     def restore(
@@ -147,10 +149,10 @@ class BudgetLedger:
         if self.total_seconds >= self.budget.max_total_seconds:
             raise BudgetExhausted("total_seconds", "总有效运行时间已用完")
 
-    async def spend_model_call(self) -> None:
+    async def spend_model_call(self, *, ledger: Store | None = None) -> None:
         self.check_model_budget()
         self.used_model_calls += 1
-        await self.persist()
+        await self.persist(ledger=ledger)
 
     def check_tool_budget(self) -> None:
         if self.used_tool_calls >= self.budget.max_tool_calls:

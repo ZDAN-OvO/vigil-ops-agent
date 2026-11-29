@@ -55,6 +55,9 @@ class Settings(BaseSettings):
     # 模型 ID 必填，实际返回模型单独记录。
     model_base_url: str = "http://127.0.0.1:3425"
     model_name: str | None = None
+    subagent_model_name: str | None = None
+    delegation_max_total: int = Field(default=8, gt=0)
+    delegation_max_concurrent: int = Field(default=4, gt=0)
     model_api_key: SecretStr | None = None
     model_timeout_seconds: float = 120.0
     model_max_retries: int = 4
