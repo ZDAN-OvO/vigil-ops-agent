@@ -333,7 +333,7 @@ textarea::placeholder { color: var(--dim); }
   padding: 8px 10px;
   font-size: 12px;
 }
-.skill-details, .hypothesis {
+.skill-details, .hypothesis, .delegation-details {
   border: 1px solid var(--line);
   border-radius: var(--radius);
 }
@@ -348,6 +348,17 @@ textarea::placeholder { color: var(--dim); }
   overflow: auto;
   white-space: pre-wrap;
 }
+.delegation-details > header {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  padding: 8px 10px 0;
+}
+.delegation-details h2 { font-size: 13px; overflow-wrap: anywhere; }
+.delegation-details dd { overflow-wrap: anywhere; }
+.delegation-observations { list-style: none; margin: 0; padding: 0; }
+.delegation-observations .source-link { text-align: start; overflow-wrap: anywhere; }
 .hypothesis { background-color: var(--surface); }
 .hypothesis-head { padding: 10px 12px 4px; }
 .hypothesis-state { margin-inline-start: 8px; font-size: 13px; }

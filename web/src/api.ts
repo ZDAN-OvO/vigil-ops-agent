@@ -133,6 +133,15 @@ export type InspectionSummaryEvent = EventOf<"inspection_summary", {
   };
 }>;
 
+export interface PublicDelegation {
+  id: string;
+  objective: string;
+  status: "pending" | "running" | "succeeded" | "failed";
+  model: string | null;
+  skills: string[];
+  observation_ids: string[];
+}
+
 export type SessionEvent =
   | CardEvent | CardUpdate | ObservationEvent | DeliveryEvent | RemediationProgress
   | InspectionSummaryEvent
@@ -152,7 +161,7 @@ export type SessionEvent =
       evidence_id?: string; id?: string; observation_id?: string;
       hypothesis_id?: string; relation?: "supporting" | "refuting" | "neutral"; rationale?: string;
     }>
-  | EventOf<"result", { status: string; summary?: string }>;
+  | EventOf<"result", { status: string; summary?: string; delegations?: PublicDelegation[] }>;
 
 export interface EventPage {
   next_after_seq: number;

@@ -9,7 +9,7 @@ import type { Access, CardEvent, Decision, DeliveryEvent, SessionEvent } from ".
 import { Card } from "./card";
 import { type ConversationRow, type MessageEvent, projectConversation } from "./conversation-projection";
 import { InspectionSummary } from "./inspection-summary";
-import { Evidence, HypothesisDetails, type ObservationJump, ProcessDetails } from "./investigation-details";
+import { DelegationDetails, Evidence, HypothesisDetails, type ObservationJump, ProcessDetails } from "./investigation-details";
 import { Stamp, time } from "./ui";
 
 function linkUrl(value: string): string {
@@ -147,10 +147,14 @@ export function Conversation({ events, access, anchor, notice, decide }: Convers
         return <p className="stamp">会话已关闭</p>;
       case "result": {
         const failed = event.status === "failed";
-        return <div className="message">
-          <Stamp className={failed ? "danger" : "warn"}>{failed ? "运行失败" : "预算已用完"}</Stamp>
-          {event.summary && !row.repeatedSummary && <p>{event.summary}</p>}
-        </div>;
+        return <>
+          {(failed || event.status === "budget_exhausted") && <div className="message">
+            <Stamp className={failed ? "danger" : "warn"}>{failed ? "运行失败" : "预算已用完"}</Stamp>
+            {event.summary && !row.repeatedSummary && <p>{event.summary}</p>}
+          </div>}
+          {!!event.delegations?.length && <DelegationDetails delegations={event.delegations}
+            observationFor={(id) => projection.observationFor(event, id)} reveal={setJump} />}
+        </>;
       }
       default:
         return null;

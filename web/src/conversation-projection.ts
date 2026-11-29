@@ -5,6 +5,7 @@ import type {
 export type MessageEvent = Extract<SessionEvent, { type: "message" }>;
 export type SkillEvent = Extract<SessionEvent, { type: "skill" }>;
 type HypothesisEvent = Extract<SessionEvent, { type: "hypothesis" }>;
+export type ResultEvent = Extract<SessionEvent, { type: "result" }>;
 export type EvidenceEvent = Extract<SessionEvent, { type: "evidence" }>;
 
 interface HypothesisVersion {
@@ -161,7 +162,7 @@ export function projectConversation(events: readonly SessionEvent[]) {
         if (event.turn_id && event.status !== "awaiting_approval") {
           completedTurns.add(scoped(event, ""));
         }
-        if (event.status === "failed" || event.status === "budget_exhausted") {
+        if (event.status === "failed" || event.status === "budget_exhausted" || event.delegations?.length) {
           const repeatedSummary = !!event.turn_id && !!event.summary && assistantTexts.has(scoped(event, event.summary));
           rows.set(key, { key, event, repeatedSummary });
         }
@@ -219,7 +220,8 @@ export function projectConversation(events: readonly SessionEvent[]) {
     rows: visible,
     cardUpdates,
     remediationProgress,
-    observationFor: (event: EvidenceEvent, id: string) => observations.get(scoped(event, id)),
+    observationFor: (event: EvidenceEvent | ResultEvent, id: string) =>
+      observations.get(scoped(event, id)),
     cardObservationFor: (event: CardEvent, id: string) => {
       const reference = scoped(event, id);
       return observations.get(scoped(event, evidenceRefs.get(reference) ?? id));

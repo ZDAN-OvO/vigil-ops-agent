@@ -14,26 +14,49 @@ from aiops.contracts import (
 )
 
 
-def delegation_payloads(
+def public_delegation_payloads(
     delegations: list[Delegation], observations: list[Observation]
 ) -> list[dict[str, Any]]:
-    """委派记录连同其返回的观测 ID，便于按委派回查观测归属。"""
+    """选择会话可公开的字段，文本脱敏由会话事件的写入方完成。"""
+    owned: dict[str, list[str]] = {}
+    for observation in observations:
+        if observation.delegation_id is not None:
+            owned.setdefault(observation.delegation_id, []).append(observation.id)
     return [
         {
             "id": item.id,
             "objective": item.objective,
             "status": item.status.value,
-            "result_summary": item.result_summary,
+            "model": item.model,
             "skills": item.skills,
-            "observation_ids": [
-                observation.id
-                for observation in observations
-                if observation.delegation_id == item.id
-            ],
-            "started_at": item.started_at.isoformat(),
-            "finished_at": item.finished_at.isoformat() if item.finished_at else None,
+            "observation_ids": list(
+                dict.fromkeys([*owned.get(item.id, []), *item.observation_ids])
+            ),
         }
         for item in delegations
+    ]
+
+
+def delegation_payloads(
+    delegations: list[Delegation], observations: list[Observation]
+) -> list[dict[str, Any]]:
+    """生成包含来源、执行时间和回执的委派报告。"""
+    return [
+        {
+            **public,
+            "result_summary": item.result_summary,
+            "started_at": item.started_at.isoformat(),
+            "finished_at": item.finished_at.isoformat() if item.finished_at else None,
+            "parent_tool_call_id": item.parent_tool_call_id,
+            "execution_started_at": (
+                item.execution_started_at.isoformat() if item.execution_started_at else None
+            ),
+            "failure_code": item.failure_code,
+            "tool_result": item.tool_result,
+        }
+        for item, public in zip(
+            delegations, public_delegation_payloads(delegations, observations), strict=True
+        )
     ]
 
 

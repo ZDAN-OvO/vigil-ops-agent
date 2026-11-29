@@ -1,9 +1,13 @@
 """通过独立同源服务在 Chrome 检查网页，不使用数据库或集群。"""
 
 import unittest
+from datetime import timedelta
 
 from fixture import CARD, LOCAL_PATH, SECRET, WHEN, Fixture
 from playwright.sync_api import expect, sync_playwright
+
+from aiops.contracts import Delegation, DelegationStatus, Observation, ObservationStatus, TimeRange
+from aiops.report import public_delegation_payloads
 
 PATH = "/sessions/alert-demo"
 COLORS = {
@@ -533,6 +537,97 @@ class BrowserCases(unittest.TestCase):
         page.get_by_role("button", name="接手恢复").click()
         expect(page).to_have_url(self.fixture.url + "/sessions/interrupted-demo")
         expect(page.locator("#session-meta")).to_have_attribute("data-state", "working")
+        self.assert_no_errors()
+
+    def test_delegations_replay_and_open_reused_observations_after_refresh(self):
+        fixture = self.fixture
+        for turn, call, obs_id, details in (
+            ("turn-demo", "query-a", "delegated-a", "发布记录原文"),
+            ("turn-demo", "query-b", "delegated-b", "日志采样原文"),
+            ("previous-turn", "query-other", "delegated-a", "其他轮的同名观测"),
+        ):
+            fixture.push(
+                "tool_call",
+                turn_id=turn,
+                id=call,
+                tool="kubernetes.list_pods",
+                summary=details,
+                status="ok",
+                observation_id=obs_id,
+                observation=details,
+            )
+        fixture.push("result", turn_id="previous-turn", status="completed")
+        first = Delegation(
+            id="a",
+            investigation_id="investigation",
+            objective="核对发布记录",
+            status=DelegationStatus.SUCCEEDED,
+            started_at=WHEN,
+            model="gateway-release",
+            skills=["bad-release"],
+            tool_result=SECRET,
+        )
+        second = Delegation(
+            id="b",
+            investigation_id="investigation",
+            objective=f"核对日志 {LOCAL_PATH}",
+            status=DelegationStatus.FAILED,
+            started_at=WHEN,
+            model="gateway-logs",
+            observation_ids=["delegated-a"],
+            failure_code="private-reason",
+        )
+        obs_a = Observation(
+            id="delegated-a",
+            investigation_id="investigation",
+            tool_call_id="query-a",
+            source="kubernetes",
+            independence_key="pods",
+            summary="发布记录原文",
+            status=ObservationStatus.OK,
+            delegation_id="a",
+            time_range=TimeRange(start=WHEN, end=WHEN + timedelta(seconds=1)),
+        )
+        obs_b = obs_a.model_copy(update={"id": "delegated-b", "delegation_id": "b"})
+        event = fixture.push(
+            "result",
+            status="completed",
+            delegations=public_delegation_payloads([first, second], [obs_a, obs_b]),
+        )
+        self.assertNotIn(LOCAL_PATH, event["delegations"][1]["objective"])
+        self.assertNotIn("tool_result", event["delegations"][0])
+        self.assertNotIn("failure_code", event["delegations"][1])
+
+        page = self.page
+        page.goto(fixture.url + PATH)
+        disclosures = page.locator("summary").filter(has_text="委派调查")
+        expect(disclosures).to_have_count(1)
+        page.reload()
+        expect(disclosures).to_have_count(1)
+        disclosures.click()
+        entries = page.locator(".delegation-details")
+        expect(entries.nth(0).get_by_role("heading")).to_have_text("核对发布记录")
+        expect(entries.nth(0).get_by_text("gateway-release")).to_be_visible()
+        expect(entries.nth(0).get_by_text("已完成", exact=True)).to_be_visible()
+        expect(entries.nth(0).get_by_text("bad-release", exact=True)).to_be_visible()
+        expect(entries.nth(1).get_by_role("heading")).to_contain_text("核对日志")
+        expect(entries.nth(1).get_by_text("gateway-logs")).to_be_visible()
+        expect(entries.nth(1).get_by_text("失败", exact=True)).to_be_visible()
+        expect(page.locator("body")).not_to_contain_text(LOCAL_PATH)
+        expect(page.get_by_text("预算已用完")).to_have_count(0)
+
+        for entry, obs_id, details in (
+            (entries.nth(0), "delegated-a", "发布记录原文"),
+            (entries.nth(1), "delegated-a", "发布记录原文"),
+            (entries.nth(1), "delegated-b", "日志采样原文"),
+        ):
+            reference = entry.get_by_role("button", name=f"查看观测 {obs_id}")
+            reference.click()
+            target = page.locator(".observation").filter(has=page.get_by_text(details, exact=True))
+            expect(target.locator(".fold-body.open pre")).to_have_text(details)
+            expect(target.locator(".fold-body.open pre")).to_be_visible()
+            target.get_by_role("button", name="返回委派观测引用").click()
+            expect(reference).to_be_focused()
         self.assert_no_errors()
 
     def test_round_failure_and_budget_status_are_visible(self):

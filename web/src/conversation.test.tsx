@@ -254,3 +254,27 @@ test("连续调查按轮次和线路归组，迟到结果与重复页保留最�
       "investigation-process", "message", "card", "investigation-process", "message"]);
   expect(projectConversation(full).rows).toEqual(projectConversation([...events, end]).rows);
 });
+
+test("完成结果展示委派，旧结果不增加条目，缺少模型和跨轮观测有明确提示", () => {
+  const events: SessionEvent[] = [
+    { ...envelope, type: "result", turn_id: "old", seq: 1, status: "completed" },
+    query(2, { turn_id: "old", status: "ok", observation_id: "old-obs" }),
+    query(3, { status: "ok", observation_id: "current-obs" }),
+    { ...envelope, type: "result", seq: 4, status: "completed", delegations: [
+      { id: "a", objective: "核对发布", status: "succeeded", model: "gateway-release",
+        skills: ["bad-release"], observation_ids: ["current-obs"] },
+      { id: "b", objective: "核对日志", status: "failed", model: null,
+        skills: ["logs"], observation_ids: ["old-obs"] },
+    ] },
+  ];
+  const { container } = render(<Conversation {...options} events={events} />);
+  const sections = container.querySelectorAll<HTMLElement>(".delegation-details");
+  expect(sections).toHaveLength(2);
+  fireEvent.click(screen.getByText("委派调查"));
+  expect(screen.getByText("gateway-release")).toBeDefined();
+  expect(within(sections[1]).getByText("未记录", { exact: true })).toBeDefined();
+  expect(screen.getByRole("button", { name: "查看观测 current-obs" })).toBeDefined();
+  expect(screen.getByText("old-obs · 观测不可回查")).toBeDefined();
+  expect(screen.queryByRole("button", { name: "查看观测 old-obs" })).toBeNull();
+  expect(screen.queryByText("预算已用完")).toBeNull();
+});

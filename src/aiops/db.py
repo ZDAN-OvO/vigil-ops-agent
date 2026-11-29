@@ -1507,8 +1507,9 @@ class Store:
                 """
                 INSERT INTO delegations (
                     id, investigation_id, objective, status, result_summary,
-                    skills, started_at, finished_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    skills, started_at, finished_at, parent_tool_call_id, execution_started_at,
+                    model, failure_code, tool_result, observation_ids
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     delegation.id,
@@ -1519,8 +1520,29 @@ class Store:
                     delegation.skills,
                     delegation.started_at,
                     delegation.finished_at,
+                    delegation.parent_tool_call_id,
+                    delegation.execution_started_at,
+                    delegation.model,
+                    delegation.failure_code,
+                    delegation.tool_result,
+                    delegation.observation_ids,
                 ),
             )
+
+    async def mark_delegation_running(
+        self, delegation_id: str, execution_started_at: datetime
+    ) -> None:
+        async with self._ledger_connection(reference=("delegations", delegation_id)) as conn:
+            cursor = await conn.execute(
+                """
+                UPDATE delegations
+                   SET status = %s, execution_started_at = COALESCE(execution_started_at, %s)
+                 WHERE id = %s AND status IN ('pending', 'running')
+                """,
+                (DelegationStatus.RUNNING.value, execution_started_at, delegation_id),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError(f"已结束的委派不能开始执行：{delegation_id}")
 
     async def finish_delegation(
         self,
@@ -1530,18 +1552,46 @@ class Store:
         result_summary: str,
         skills: Sequence[str],
         finished_at: datetime,
+        model: str | None = None,
+        failure_code: str | None = None,
+        tool_result: str | None = None,
+        observation_ids: Sequence[str] | None = None,
     ) -> None:
         async with self._ledger_connection(reference=("delegations", delegation_id)) as conn:
             cursor = await conn.execute(
                 """
                 UPDATE delegations
-                   SET status = %s, result_summary = %s, skills = %s, finished_at = %s
+                   SET status = %s, result_summary = %s, skills = %s, finished_at = %s,
+                       model = %s, failure_code = %s, tool_result = %s,
+                       observation_ids = COALESCE(%s, observation_ids)
                  WHERE id = %s
                 """,
-                (status.value, result_summary[:2000], list(skills), finished_at, delegation_id),
+                (
+                    status.value,
+                    result_summary[:2000],
+                    list(skills),
+                    finished_at,
+                    model,
+                    failure_code,
+                    tool_result,
+                    list(observation_ids) if observation_ids is not None else None,
+                    delegation_id,
+                ),
             )
             if cursor.rowcount != 1:
                 raise LookupError(f"委派调查不存在：{delegation_id}")
+
+    async def get_delegation_by_parent_call(
+        self, investigation_id: str, parent_tool_call_id: str
+    ) -> Delegation | None:
+        async with self._connection() as conn:
+            cursor = await conn.execute(
+                "SELECT * FROM delegations WHERE investigation_id = %s "
+                "AND parent_tool_call_id = %s",
+                (investigation_id, parent_tool_call_id),
+            )
+            row = await cursor.fetchone()
+        return _delegation_from_row(row) if row else None
 
     async def list_delegations(self, investigation_id: str) -> list[Delegation]:
         async with self._connection() as conn:
@@ -1753,6 +1803,12 @@ def _delegation_from_row(row: dict) -> Delegation:
         started_at=row["started_at"],
         finished_at=row["finished_at"],
         created_at=row.get("created_at"),
+        parent_tool_call_id=row.get("parent_tool_call_id"),
+        execution_started_at=row.get("execution_started_at"),
+        model=row.get("model"),
+        failure_code=row.get("failure_code"),
+        tool_result=row.get("tool_result"),
+        observation_ids=list(row.get("observation_ids") or []),
     )
 
 
