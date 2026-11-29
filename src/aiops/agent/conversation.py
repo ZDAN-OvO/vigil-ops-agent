@@ -7,31 +7,44 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from math import ceil
 from typing import Protocol
 from uuid import uuid4
 
 from langchain_core.language_models import BaseChatModel
 
 from aiops.actions.executor import ActionExecutor
+from aiops.agent.budget import PHASE_INVESTIGATION, BudgetExhausted, BudgetLedger
+from aiops.agent.context import AgentContext, Progress
+from aiops.agent.delegation import ReadOnlyViolation
 from aiops.agent.engine import LangChainInvestigation
-from aiops.agent.inspection import InspectionReviewer, SubmitInspectionReview
+from aiops.agent.inspection import InspectionReviewer, InspectionRunScope, SubmitInspectionReview
+from aiops.agent.middleware import RunCancelled
 from aiops.agent.session_runtime import AwaitingActionReceipt, CardActions, RunScope, redact_text
 from aiops.config import Settings
 from aiops.contracts import (
+    AuditEvent,
     Budget,
     Incident,
     Investigation,
     InvestigationStatus,
+    InvestigationTask,
     SkillTrigger,
     SkillUsage,
+    TaskOutcome,
+    TaskPhase,
+    TerminationCode,
     TimeRange,
+    ToolRequestState,
 )
 from aiops.db import Store
 from aiops.inspection.models import Observation
 from aiops.inspection.runtime import InspectionRound
 from aiops.investigation.toolbox import ToolboxProtocol
+from aiops.report import delegation_payloads
 from aiops.sessions.checkpoint import SessionCheckpointer
 from aiops.sessions.models import HEARTBEAT_SECONDS, Lease, LeaseLost, SessionEvent, Turn, TurnLane
+from aiops.sessions.projection import project_payload
 from aiops.sessions.store import SessionStore
 
 InspectionReviewRefresh = Callable[[], Awaitable[tuple[tuple[Observation, ...], list[dict]] | None]]
@@ -86,10 +99,11 @@ class ConversationDriver:
         lease = await scope.store.claim_investigation(scope.run, f"inspection-agent-{uuid4().hex}")
         if turn is None or lease is None:
             raise LeaseLost(scope.run.id)
-        heartbeat = asyncio.create_task(ConversationRun(self, lease).heartbeat())
+        run = ConversationRun(self, lease)
+        heartbeat = asyncio.create_task(run.heartbeat())
         try:
             return await self._review_inspection(
-                scope, observations, candidates, timeout, lease, refresh
+                scope, observations, candidates, timeout, run, refresh
             )
         finally:
             heartbeat.cancel()
@@ -103,9 +117,10 @@ class ConversationDriver:
         observations,
         candidates,
         timeout: float,
-        lease: Lease,
+        run: ConversationRun,
         refresh: InspectionReviewRefresh | None,
     ) -> tuple[SubmitInspectionReview | None, Turn, str, str | None]:
+        lease = run.lease
         turn = await self.sessions.start_main_turn(lease)
         if turn is None:
             raise LeaseLost(scope.run.id)
@@ -113,7 +128,7 @@ class ConversationDriver:
         budget = Budget(
             max_tool_calls=settings.investigation_budget_tool_calls,
             max_model_calls=settings.investigation_budget_model_calls,
-            max_wall_clock_seconds=max(1, int(timeout)),
+            max_wall_clock_seconds=max(1, ceil(timeout)),
             max_action_seconds=settings.investigation_budget_action_seconds,
         )
         skill = scope.sop.skill
@@ -145,11 +160,22 @@ class ConversationDriver:
                 )
             ],
         )
-        async with self.sessions.run(lease, turn.id) as tx:
-            await scope.store.require_active(tx.conn, scope.run)
+        run_scope = InspectionRunScope(
+            self.sessions, lease, turn, run._check_heartbeat, self.project_text, scope
+        )
+        task = InvestigationTask(
+            investigation_id=investigation.id, phase=TaskPhase.RUNNING, calendar_started_at=started
+        )
+        async with run_scope.transaction() as tx:
             await tx.ledger.save_incident(incident)
             await tx.ledger.create_investigation(investigation)
-        review = reviewer = None
+            await tx.ledger.create_task(task)
+        store = self.store.for_turn(lease, turn.id)
+        usage = BudgetLedger.restore(
+            store=store, investigation_id=investigation.id, budget=budget, task=task
+        )
+        review = None
+        violation = None
         reason = "model_unavailable"
         if timeout <= 0:
             reason = "insufficient_investigation_budget"
@@ -157,30 +183,82 @@ class ConversationDriver:
             try:
                 async with asyncio.timeout(timeout):
                     model = self.model or LangChainInvestigation.build_model(settings)
-                    reviewer = InspectionReviewer(model, scope, budget)
-                    review = await reviewer.review(observations, candidates)
-                    if review and refresh and reviewer.model_calls < budget.max_model_calls:
-                        updated = await refresh()
-                        if updated is not None:
-                            review = await reviewer.review(*updated)
+                    subagent_name = (settings.subagent_model_name or "").strip()
+                    subagent_model = (
+                        LangChainInvestigation.build_model(settings, model_name=subagent_name)
+                        if subagent_name
+                        else model
+                    )
+                    context = AgentContext(
+                        store=store,
+                        incident=incident,
+                        investigation_id=investigation.id,
+                        window=incident.time_range,
+                        budget=usage,
+                        toolbox=None,
+                        executor=None,
+                        runtime_path=settings.runtime_path,
+                        max_observation_chars=settings.investigation_max_observation_chars,
+                        tool_timeout_seconds=settings.tool_timeout_seconds,
+                        model_reserve_seconds=settings.investigation_action_model_reserve_seconds,
+                        progress=Progress(),
+                        scope=run_scope,
+                    )
+                    await usage.start()
+                    reviewer = InspectionReviewer(model, scope, subagent_model, context, settings)
+                    review = await self._run_inspection_review(
+                        reviewer, observations, candidates, refresh
+                    )
                 reason = None if review is not None else "invalid_review"
             except LeaseLost:
                 raise
-            except TimeoutError:
-                review = None
+            except (BudgetExhausted, TimeoutError):
                 reason = "investigation_budget_exhausted"
+            except RunCancelled:
+                reason = TerminationCode.CANCELLED.value
+            except ReadOnlyViolation as exc:
+                reason = TerminationCode.READ_ONLY_VIOLATION.value
+                violation = self.project_text(str(exc))[:500]
             except Exception:
-                review = None
                 reason = "investigation_failed"
         summary = self.project_text(review.explanation) if review else "巡检核对未完成，需人工核对"
-        async with self.sessions.run(lease, turn.id) as tx:
-            _, finished = await scope.store.require_active(tx.conn, scope.run)
-            if reviewer is not None:
-                await tx.ledger.add_usage(
-                    investigation.id,
-                    tool_calls=reviewer.tool_calls,
-                    model_calls=reviewer.model_calls,
+        async with run_scope.transaction() as tx:
+            finished = await scope.store.now(tx.conn)
+            if usage.phase == PHASE_INVESTIGATION:
+                await usage.pause(ledger=tx.ledger)
+            await tx.ledger.add_usage(
+                investigation.id,
+                tool_calls=usage.used_tool_calls,
+                model_calls=usage.used_model_calls,
+            )
+            for request in await tx.ledger.list_tool_requests(investigation.id):
+                if request.state is ToolRequestState.RUNNING:
+                    await tx.ledger.finish_tool_request(
+                        investigation.id,
+                        request.tool_call_id,
+                        state=ToolRequestState.FAILED,
+                        error_code="interrupted",
+                        result={"tool_message": '{"error":"interrupted"}'},
+                    )
+            if violation is not None:
+                await tx.ledger.append_audit(
+                    [
+                        AuditEvent(
+                            id=f"audit-{uuid4().hex[:12]}",
+                            correlation_id=investigation.id,
+                            actor="agent-runtime",
+                            event="delegation.read_only_violation",
+                            occurred_at=finished,
+                            payload={"detail": violation},
+                        )
+                    ]
                 )
+            await tx.ledger.finish_task(
+                investigation.id,
+                outcome=TaskOutcome.DIAGNOSIS_ONLY if review else TaskOutcome.INCONCLUSIVE,
+                termination_code=reason or "inspection_reviewed",
+                finished_at=finished,
+            )
             await tx.ledger.set_investigation_status(
                 investigation.id,
                 InvestigationStatus.COMPLETED if review else InvestigationStatus.INCONCLUSIVE,
@@ -189,20 +267,50 @@ class ConversationDriver:
                 finished_at=finished,
             )
             await tx.append_event("message", {"role": "assistant", "text": summary, "lane": "main"})
-            await tx.append_event(
-                "result",
-                {
-                    "schema_version": 1,
-                    "status": "completed",
-                    "summary": summary,
-                    "exit_code": 0,
-                    "investigation_id": investigation.id,
-                    "termination_code": reason or "inspection_reviewed",
-                    "lane": "main",
-                },
-            )
+            result = {
+                "schema_version": 1,
+                "status": "completed",
+                "summary": summary,
+                "exit_code": 0,
+                "investigation_id": investigation.id,
+                "termination_code": reason or "inspection_reviewed",
+                "lane": "main",
+            }
+            delegations = await tx.ledger.list_delegations(investigation.id)
+            if delegations:
+                observations = await tx.ledger.list_observations(investigation.id)
+                result["delegations"] = project_payload(
+                    delegation_payloads(delegations, observations)
+                )
+            await tx.append_event("result", result)
             await tx.set_turn_state("completed")
         return review, turn, investigation.id, reason
+
+    @staticmethod
+    async def _run_inspection_review(reviewer, observations, candidates, refresh):
+        async def review_round():
+            review = await reviewer.review(observations, candidates)
+            if review and refresh and reviewer.context.budget.remaining()["model_calls"]:
+                updated = await refresh()
+                if updated is not None:
+                    review = await reviewer.review(*updated)
+            await reviewer.ensure_active()
+            return review
+
+        async with reviewer.running():
+            review_task = asyncio.create_task(review_round())
+            stop_task = asyncio.create_task(reviewer.watch_stop())
+            try:
+                done, _ = await asyncio.wait(
+                    (review_task, stop_task), return_when=asyncio.FIRST_COMPLETED
+                )
+                if stop_task in done:
+                    stop_task.result()
+                return review_task.result()
+            finally:
+                for task in (review_task, stop_task):
+                    task.cancel()
+                await asyncio.gather(review_task, stop_task, return_exceptions=True)
 
     @asynccontextmanager
     async def claim(

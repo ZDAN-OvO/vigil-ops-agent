@@ -43,7 +43,7 @@ class ReviewModel:
         self.mismatch = False
 
     def bind_tools(self, bindings):
-        self.bindings = [tool.__name__ for tool in bindings]
+        self.bindings = [tool.name if hasattr(tool, "name") else tool.__name__ for tool in bindings]
         return self
 
     async def ainvoke(self, messages):
@@ -253,7 +253,11 @@ def test_same_fault_shares_quota_across_rules_rounds_and_alerts(isolated_serve_d
             assert round_one.result["rules"][1]["status"] == "lower_priority"
             assert round_two.result["rules"][-1]["status"] == "fault_already_handled"
             assert len(state.model.calls) == 2
-            assert sorted(state.model.bindings) == ["ReadInspectionCheck", "SubmitInspectionReview"]
+            assert sorted(state.model.bindings) == [
+                "ReadInspectionCheck",
+                "SubmitInspectionReview",
+                "task",
+            ]
             if first == "inspection":
                 assert round_one.result["actions"][job["proposal_id"]]["status"] == "applied"
                 [review] = await _rows(ledger, "SELECT * FROM remediation_inspection_reviews")

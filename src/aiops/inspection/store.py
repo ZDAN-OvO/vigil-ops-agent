@@ -1,6 +1,7 @@
 """数据库裁决巡检时点、轮次所有权及证据提交。"""
 
-from dataclasses import replace
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from uuid import uuid4
 
@@ -9,7 +10,7 @@ from psycopg.types.json import Jsonb
 
 from aiops.actions.remediation_alerts import lock_workload_alerts
 from aiops.actions.remediation_faults import record_abnormal_observation
-from aiops.db import Store
+from aiops.db import Store, _delegation_from_row, _observation_from_row
 from aiops.inspection.evidence import WORKLOAD_CHECKS, fresh
 from aiops.inspection.models import (
     Check,
@@ -19,13 +20,24 @@ from aiops.inspection.models import (
     RunStatus,
     Sample,
 )
+from aiops.report import delegation_payloads
 from aiops.sessions.models import LEASE_SECONDS, Lease, LeaseLost, Turn
 from aiops.sessions.projection import project_payload, project_text
-from aiops.sessions.store import SessionStore, _one
+from aiops.sessions.store import RunTransaction, SessionStore, _one
 
 
 def _run(row: dict) -> InspectionRun:
     return InspectionRun(**{**row, "checks": tuple(Check.model_validate(i) for i in row["checks"])})
+
+
+@dataclass(frozen=True)
+class ReviewSampling:
+    """复核重采在会话租约内发送，并在巡检证据事务中记录观测。"""
+
+    lease: Lease
+    turn_id: str
+    before_send: Callable[[], None]
+    record: Callable[[RunTransaction, Observation, datetime], Awaitable[None]]
 
 
 class InspectionStore:
@@ -176,8 +188,12 @@ class InspectionStore:
             current, now = await self.require_active(conn, run)
             return (current.deadline - now).total_seconds()
 
-    async def registered_check(self, run: InspectionRun, check: Check) -> tuple[Check, float]:
+    async def registered_check(
+        self, run: InspectionRun, check: Check, *, review: ReviewSampling | None = None
+    ) -> tuple[Check, float]:
         async with self._store.transaction() as conn:
+            if review is not None:
+                await self.sessions.require_turn(conn, review.lease, review.turn_id)
             current, now = await self.require_active(conn, run)
             registered = next((entry for entry in current.checks if entry == check), None)
             if registered is None:
@@ -198,7 +214,13 @@ class InspectionStore:
             return _run(row) if row is not None else None
 
     async def save_observation(
-        self, run: InspectionRun, check: Check, sample: Sample, *, initial: bool = True
+        self,
+        run: InspectionRun,
+        check: Check,
+        sample: Sample,
+        *,
+        initial: bool = True,
+        review: ReviewSampling | None = None,
     ) -> Observation:
         workload_abnormal = (
             check.check_id in WORKLOAD_CHECKS
@@ -210,6 +232,11 @@ class InspectionStore:
                 await lock_workload_alerts(
                     conn, run.cluster, check.target["namespace"], check.target["name"]
                 )
+            turn = (
+                await self.sessions.require_turn(conn, review.lease, review.turn_id)
+                if review is not None
+                else None
+            )
             current, now = await self.require_active(conn, run)
             if check not in current.checks:
                 raise ValueError("检查不属于本轮巡检")
@@ -218,6 +245,9 @@ class InspectionStore:
                 await record_abnormal_observation(conn, current, observation)
             if not initial:
                 await self._append_summary(conn, current)
+            if review is not None:
+                tx = RunTransaction(self.sessions, conn, review.lease, turn)
+                await review.record(tx, observation, now)
             return observation
 
     async def _insert_observation(
@@ -267,6 +297,20 @@ class InspectionStore:
                 (observation_id,),
             )
             return Observation(**row) if row is not None else None
+
+    async def latest_observations(self, run: InspectionRun) -> list[Observation]:
+        async with self._store.transaction() as conn:
+            await self.require_active(conn, run)
+            rows = await conn.execute(
+                """
+                SELECT DISTINCT ON (ordinal) id, ordinal, check_id, target, status, reason,
+                    sampled_at, evidence, evidence_refs
+                FROM inspection_observations WHERE run_id = %s
+                ORDER BY ordinal, recorded_order DESC
+                """,
+                (run.id,),
+            )
+            return [Observation(**row) for row in await rows.fetchall()]
 
     async def publish_summary(self, run: InspectionRun) -> None:
         async with self._store.transaction() as conn:
@@ -395,16 +439,7 @@ class InspectionStore:
             "UPDATE inspection_runs SET status = %s, reason = %s, finished_at = %s WHERE id = %s",
             (status, reason, now, run.id),
         )
-        await conn.execute(
-            """
-            UPDATE investigations i
-            SET status = 'aborted', finished_at = GREATEST(i.started_at, %s),
-                termination_reason = %s
-            FROM session_turns t
-            WHERE t.id = i.session_turn_id AND t.session_id = %s AND i.status = 'running'
-            """,
-            (now, reason or "inspection_ended", run.session_id),
-        )
+        await self._finish_reviews(conn, run, now, reason or "inspection_ended")
         await conn.execute(
             "UPDATE session_turns SET state = 'aborted', finished_at = %s "
             "WHERE session_id = %s AND finished_at IS NULL",
@@ -422,3 +457,87 @@ class InspectionStore:
         finished = replace(run, status=status, reason=reason, finished_at=now)
         await self._append_summary(conn, finished)
         return finished
+
+    async def _finish_reviews(
+        self, conn: AsyncConnection, run: InspectionRun, now: datetime, reason: str
+    ) -> None:
+        # 结轮持有会话与巡检行锁，可收回旧租约已经接收的委派。
+        investigations = await conn.execute(
+            """
+            UPDATE investigations i
+               SET status = 'aborted', finished_at = GREATEST(i.started_at, %s),
+                   termination_reason = %s,
+                   used_tool_calls = COALESCE(task.used_tool_calls, i.used_tool_calls),
+                   used_model_calls = COALESCE(task.used_model_calls, i.used_model_calls)
+              FROM session_turns t
+              LEFT JOIN investigations owned ON owned.session_turn_id = t.id
+              LEFT JOIN investigation_tasks task ON task.investigation_id = owned.id
+             WHERE t.id = i.session_turn_id AND owned.id = i.id AND t.session_id = %s
+               AND i.status = 'running'
+            RETURNING i.id, i.session_turn_id
+            """,
+            (now, reason, run.session_id),
+        )
+        for row in await investigations.fetchall():
+            investigation_id = row["id"]
+            await conn.execute(
+                """
+                UPDATE investigation_tasks
+                   SET phase = 'terminal', outcome = 'aborted', termination_code = %s,
+                       finished_at = GREATEST(calendar_started_at, %s), updated_at = %s
+                 WHERE investigation_id = %s AND phase <> 'terminal'
+                """,
+                (reason, now, now, investigation_id),
+            )
+            await conn.execute(
+                """
+                UPDATE delegations d
+                   SET status = 'failed', failure_code = 'interrupted',
+                       result_summary = '巡检结束，本次委派中断。',
+                       tool_result = '巡检结束，本次委派中断。',
+                       finished_at = GREATEST(d.started_at, %s),
+                       observation_ids = ARRAY(
+                           SELECT DISTINCT o.id FROM observations o
+                           WHERE o.investigation_id = d.investigation_id
+                             AND (o.delegation_id = d.id OR o.id = ANY(d.observation_ids))
+                       )
+                 WHERE d.investigation_id = %s AND d.status IN ('pending', 'running')
+                """,
+                (now, investigation_id),
+            )
+            await conn.execute(
+                """
+                UPDATE tool_requests SET state = 'failed', error_code = 'interrupted',
+                    finished_at = GREATEST(started_at, %s)
+                WHERE investigation_id = %s AND state = 'running'
+                """,
+                (now, investigation_id),
+            )
+            rows = await conn.execute(
+                "SELECT * FROM delegations WHERE investigation_id = %s ORDER BY started_at, id",
+                (investigation_id,),
+            )
+            if not (delegations := [_delegation_from_row(item) for item in await rows.fetchall()]):
+                continue
+            observations = await conn.execute(
+                "SELECT * FROM observations WHERE investigation_id = %s", (investigation_id,)
+            )
+            payload = delegation_payloads(
+                delegations, [_observation_from_row(item) for item in await observations.fetchall()]
+            )
+            await self.sessions.append_event(
+                conn,
+                run.session_id,
+                "result",
+                {
+                    "schema_version": 1,
+                    "status": "failed",
+                    "summary": "巡检核对中断，需人工核对",
+                    "exit_code": 1,
+                    "investigation_id": investigation_id,
+                    "termination_code": reason,
+                    "lane": "main",
+                    "delegations": project_payload(payload),
+                },
+                turn_id=row["session_turn_id"],
+            )
