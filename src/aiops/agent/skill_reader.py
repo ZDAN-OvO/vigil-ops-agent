@@ -15,7 +15,7 @@ from deepagents.backends.utils import file_data_to_string, slice_read_response, 
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import ToolMessage
 
-from aiops.agent.delegation import CURRENT_DELEGATION
+from aiops.agent.delegation import CURRENT_DELEGATION, DelegationStopped, check_delegation_active
 from aiops.agent.middleware import RunCancelled, cancel_requested
 from aiops.agent.tools import _finish_request, _prepare_request
 from aiops.contracts import SkillTrigger, ToolRequestState
@@ -113,13 +113,14 @@ class SkillReadMiddleware(AgentMiddleware):
             token = _skill_read.set(capture)
             try:
                 await ctx.ensure_active()
+                check_delegation_active()
                 async with asyncio.timeout(
                     ctx.budget.read_tool_timeout(configured=ctx.tool_timeout_seconds)
                 ):
                     result = await handler(request)
                 if not isinstance(result, ToolMessage):
                     raise TypeError("Skill 文件读取未返回工具消息")
-            except LeaseLost:
+            except (LeaseLost, DelegationStopped):
                 raise
             except Exception as exc:  # noqa: BLE001 - 保存失败结果，重放时不重新打开文件
                 result = ToolMessage(
