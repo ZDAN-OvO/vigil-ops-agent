@@ -25,7 +25,7 @@ def test_delegation_payloads_keep_owned_and_reused_observations():
         tool_result="内部回执",
         result_summary="内部摘要",
         skills=["bad-release"],
-        observation_ids=["owned", "shared", "shared"],
+        observation_ids=["owned", "shared", "shared", "unavailable", "foreign"],
     )
     shared = Observation(
         id="shared",
@@ -39,8 +39,12 @@ def test_delegation_payloads_keep_owned_and_reused_observations():
         time_range=TimeRange(start=started_at, end=started_at + timedelta(seconds=1)),
     )
     owned = shared.model_copy(update={"id": "owned", "delegation_id": current.id})
+    foreign = shared.model_copy(
+        update={"id": "foreign", "investigation_id": "other", "delegation_id": current.id}
+    )
+    observations = [shared, owned, foreign]
 
-    public = public_delegation_payloads([legacy, current], [shared, owned])
+    public = public_delegation_payloads([legacy, current], observations)
     assert public == [
         {
             "id": "legacy",
@@ -60,11 +64,11 @@ def test_delegation_payloads_keep_owned_and_reused_observations():
         },
     ]
     assert shared.delegation_id == legacy.id
-    historical, report = delegation_payloads([legacy, current], [shared, owned])
+    historical, report = delegation_payloads([legacy, current], observations)
     assert historical["started_at"] == started_at.isoformat()
     assert historical["execution_started_at"] is None
     assert historical["finished_at"] is None
-    assert historical["tool_result"] is None
+    assert "tool_result" not in historical
     assert historical["observation_ids"] == ["shared"]
     assert report == {
         **public[1],
@@ -73,6 +77,5 @@ def test_delegation_payloads_keep_owned_and_reused_observations():
         "finished_at": started_at.isoformat(),
         "parent_tool_call_id": "parent-call",
         "failure_code": "interrupted",
-        "tool_result": "内部回执",
         "result_summary": "内部摘要",
     }

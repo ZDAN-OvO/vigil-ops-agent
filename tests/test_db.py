@@ -718,6 +718,117 @@ def test_skills_and_delegations_round_trip(ids):
     assert observations[0].delegation_id == ids["delegation"]
 
 
+def test_delegation_terminal_replay_and_observation_scope(isolated_serve_dsn):
+    ids = {
+        "incident": "inc-delegation-replay",
+        "investigation": "inv-delegation-replay",
+        "delegation": "dlg-delegation-replay",
+        "tool_call": "call-delegation-replay",
+    }
+
+    async def scenario():
+        async with Store.open(isolated_serve_dsn) as store:
+            await store.migrate()
+            await store.save_incident(incident(ids))
+            current = investigation(ids)
+            foreign = current.model_copy(update={"id": f"{current.id}-foreign"})
+            await store.create_investigation(current)
+            await store.create_investigation(foreign)
+            source = Delegation(
+                id=ids["delegation"],
+                investigation_id=current.id,
+                objective="首轮取证",
+                started_at=START,
+            )
+            await store.create_delegation(source)
+            observation = Observation(
+                id=f"obs-{source.id}",
+                investigation_id=current.id,
+                tool_call_id=ids["tool_call"],
+                source="kubernetes",
+                independence_key="kubernetes:pods",
+                summary="首轮观测",
+                status=ObservationStatus.OK,
+                delegation_id=source.id,
+                time_range=TimeRange(start=START, end=START + timedelta(seconds=1)),
+            )
+            await store.save_observation(observation)
+            other_observation = observation.model_copy(
+                update={
+                    "id": f"{observation.id}-foreign",
+                    "investigation_id": foreign.id,
+                    "delegation_id": None,
+                }
+            )
+            await store.save_observation(other_observation)
+
+            item = source.model_copy(
+                update={"id": f"{source.id}-reuse", "parent_tool_call_id": ids["tool_call"]}
+            )
+            invalid_ids = (other_observation.id, "missing-observation")
+            for invalid in invalid_ids:
+                with pytest.raises(ValueError, match="观测引用"):
+                    await store.create_delegation(
+                        item.model_copy(update={"observation_ids": [invalid]})
+                    )
+            await store.create_delegation(item)
+            with pytest.raises(psycopg.errors.UniqueViolation):
+                await store.create_delegation(
+                    item.model_copy(update={"id": f"{item.id}-duplicate"})
+                )
+            started = START + timedelta(seconds=1)
+            await store.mark_delegation_running(item.id, started)
+            finished = {
+                "result_summary": "完成",
+                "skills": ["bad-release"],
+                "finished_at": started + timedelta(seconds=1),
+            }
+            for invalid in invalid_ids:
+                with pytest.raises(ValueError, match="观测引用"):
+                    await store.finish_delegation(
+                        item.id,
+                        status=DelegationStatus.SUCCEEDED,
+                        observation_ids=[invalid],
+                        **finished,
+                    )
+            await store.finish_delegation(
+                item.id,
+                status=DelegationStatus.SUCCEEDED,
+                model="gateway-model",
+                tool_result="成功回执",
+                observation_ids=[observation.id],
+                **finished,
+            )
+            completed = await store.get_delegation_by_parent_call(current.id, ids["tool_call"])
+            assert completed.execution_started_at == started
+            assert completed.observation_ids == [observation.id]
+            assert completed.model == "gateway-model"
+            assert completed.tool_result == "成功回执"
+            assert (await store.list_observations(current.id))[0].delegation_id == source.id
+            for repeated_status in (DelegationStatus.SUCCEEDED, DelegationStatus.FAILED):
+                await store.finish_delegation(item.id, status=repeated_status, **finished)
+            assert (
+                await store.get_delegation_by_parent_call(current.id, ids["tool_call"]) == completed
+            )
+
+            await store.finish_delegation(
+                source.id,
+                status=DelegationStatus.FAILED,
+                failure_code="interrupted",
+                tool_result="中断回执",
+                **finished,
+            )
+            await store.finish_delegation(source.id, status=DelegationStatus.SUCCEEDED, **finished)
+            [failed] = [
+                row for row in await store.list_delegations(current.id) if row.id == source.id
+            ]
+            assert failed.status is DelegationStatus.FAILED
+            assert failed.failure_code == "interrupted"
+            assert failed.tool_result == "中断回执"
+
+    run(scenario())
+
+
 async def _legacy_delegation_phase(phase, session_id=None):
     """由基线解释器执行，使用基线的账本及报告编码。"""
     inv_id = "inv-delegation-upgrade"
@@ -930,7 +1041,9 @@ def test_delegation_upgrade_and_rollback(isolated_serve_dsn):
                 assert report["legacy"]["observation_ids"] == [obs.id]
                 assert report["ran"]["observation_ids"] == [obs.id]
                 assert report["ran"]["model"] == "gateway-model"
-                assert report["ran"]["tool_result"] == "成功回执"
+                assert "tool_result" not in report["ran"]
+                completed = await ledger.get_delegation_by_parent_call(inv_id, "call-ran")
+                assert completed.tool_result == "成功回执"
             assert await sessions.release_lease(lease)
 
     run(upgrade())

@@ -18,10 +18,14 @@ def public_delegation_payloads(
     delegations: list[Delegation], observations: list[Observation]
 ) -> list[dict[str, Any]]:
     """选择会话可公开的字段，文本脱敏由会话事件的写入方完成。"""
-    owned: dict[str, list[str]] = {}
+    owned: dict[tuple[str, str], list[str]] = {}
+    observed: dict[str, set[str]] = {}
     for observation in observations:
+        observed.setdefault(observation.investigation_id, set()).add(observation.id)
         if observation.delegation_id is not None:
-            owned.setdefault(observation.delegation_id, []).append(observation.id)
+            owned.setdefault((observation.investigation_id, observation.delegation_id), []).append(
+                observation.id
+            )
     return [
         {
             "id": item.id,
@@ -29,9 +33,13 @@ def public_delegation_payloads(
             "status": item.status.value,
             "model": item.model,
             "skills": item.skills,
-            "observation_ids": list(
-                dict.fromkeys([*owned.get(item.id, []), *item.observation_ids])
-            ),
+            "observation_ids": [
+                observation_id
+                for observation_id in dict.fromkeys(
+                    [*owned.get((item.investigation_id, item.id), []), *item.observation_ids]
+                )
+                if observation_id in observed.get(item.investigation_id, ())
+            ],
         }
         for item in delegations
     ]
@@ -40,7 +48,7 @@ def public_delegation_payloads(
 def delegation_payloads(
     delegations: list[Delegation], observations: list[Observation]
 ) -> list[dict[str, Any]]:
-    """生成包含来源、执行时间和回执的委派报告。"""
+    """生成包含来源、执行时间和结果摘要的委派报告。"""
     return [
         {
             **public,
@@ -52,7 +60,6 @@ def delegation_payloads(
                 item.execution_started_at.isoformat() if item.execution_started_at else None
             ),
             "failure_code": item.failure_code,
-            "tool_result": item.tool_result,
         }
         for item, public in zip(
             delegations, public_delegation_payloads(delegations, observations), strict=True
