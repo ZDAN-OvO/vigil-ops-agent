@@ -3,12 +3,12 @@
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from uuid import uuid4
 
 from aiops.inspection.config import InspectionSOP
 from aiops.inspection.models import Check, InspectionRun, Observation, Sample
-from aiops.inspection.store import InspectionStore
+from aiops.inspection.store import InspectionStore, ReviewSampling
 from aiops.sessions.models import HEARTBEAT_SECONDS, LeaseLost
 
 _LOG = logging.getLogger(__name__)
@@ -21,22 +21,33 @@ class InspectionRound:
     store: InspectionStore
     sop: InspectionSOP
     _sample: SampleCheck
+    _sampling_locks: dict[int, asyncio.Lock] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
 
-    async def sample(self, check: Check, *, initial: bool) -> Observation:
-        check, remaining = await self.store.registered_check(self.run, check)
-        try:
-            async with asyncio.timeout(remaining):
-                sample = await self._sample(check, self.run.id, remaining)
-        except TimeoutError:
-            sample = Sample.insufficient("timeout")
-        except Exception as exc:
-            _LOG.warning("巡检采集失败（%s，%s）", check.check_id, type(exc).__name__)
-            sample = Sample.insufficient("collection_failed")
-        return await self.store.save_observation(self.run, check, sample, initial=initial)
+    async def sample(
+        self, check: Check, *, initial: bool, review: ReviewSampling | None = None
+    ) -> Observation:
+        # 同一序号持锁到事务提交，使账本的登记顺序与采集顺序一致。
+        async with self._sampling_locks.setdefault(check.ordinal, asyncio.Lock()):
+            check, remaining = await self.store.registered_check(self.run, check, review=review)
+            if review is not None:
+                await review.before_send()
+            try:
+                async with asyncio.timeout(remaining):
+                    sample = await self._sample(check, self.run.id, remaining)
+            except TimeoutError:
+                sample = Sample.insufficient("timeout")
+            except Exception as exc:
+                _LOG.warning("巡检采集失败（%s，%s）", check.check_id, type(exc).__name__)
+                sample = Sample.insufficient("collection_failed")
+            return await self.store.save_observation(
+                self.run, check, sample, initial=initial, review=review
+            )
 
-    async def resample(self, check: Check) -> Observation:
+    async def resample(self, check: Check, *, review: ReviewSampling | None = None) -> Observation:
         """只允许本轮登记检查，补采追加独立证据并刷新摘要。"""
-        return await self.sample(check, initial=False)
+        return await self.sample(check, initial=False, review=review)
 
 
 InspectionHook = Callable[[InspectionRound, tuple[Observation, ...]], Awaitable[None]]
