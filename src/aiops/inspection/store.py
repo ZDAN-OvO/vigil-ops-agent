@@ -36,7 +36,7 @@ class ReviewSampling:
 
     lease: Lease
     turn_id: str
-    before_send: Callable[[], None]
+    before_send: Callable[[], Awaitable[None]]
     record: Callable[[RunTransaction, Observation, datetime], Awaitable[None]]
 
 

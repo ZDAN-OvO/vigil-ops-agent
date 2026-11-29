@@ -12,6 +12,8 @@ from test_remediation_store import _ledgers, _rows
 
 from aiops.agent.engine import LangChainInvestigation
 from aiops.agent.model_origin import GatewayChatOpenAI
+from aiops.inspection.models import Sample
+from aiops.inspection.runtime import InspectionRound
 from aiops.sessions.models import LeaseLost
 
 
@@ -124,6 +126,157 @@ def test_review_inspection_runs_two_resamples_in_parallel(isolated_serve_dsn):
                 item["observation_id"]
                 for item in (e.payload for e in events if e.type == "tool_call")
             } == {r.id for r in records}
+
+    asyncio.run(run())
+
+
+def test_same_ordinal_resamples_keep_newer_healthy_evidence(isolated_serve_dsn, monkeypatch):
+    async def run():
+        async with _ledgers(isolated_serve_dsn) as (ledger, other):
+            state = Scenario(ledger, other)
+            await state.prepare()
+            scope, observations = await state.begin()
+            older_sampled = asyncio.Event()
+            release_older = asyncio.Event()
+            newer_attempted = asyncio.Event()
+            newer_registered = asyncio.Event()
+            newer_committed = asyncio.Event()
+
+            class SameCheckModel(DelegatingModel):
+                async def child_reply(self, messages):
+                    if len(messages) != 3:
+                        return await super().child_reply(messages)
+                    if messages[1].content == "1":
+                        await older_sampled.wait()
+                    return _call("ReadInspectionCheck", "sample", ordinal=1)
+
+            async def sample(check, run_id, remaining):
+                if older_sampled.is_set():
+                    state.clock.advance(1)
+                    return Sample("healthy", None, state.clock(), {"value": 1})
+                old = await scope._sample(check, run_id, remaining)
+                older_sampled.set()
+                await release_older.wait()
+                return old
+
+            original_resample = InspectionRound.resample
+            original_register = scope.store.registered_check
+
+            async def track_resample(round_scope, check, **kwargs):
+                newer = older_sampled.is_set()
+                if newer:
+                    newer_attempted.set()
+                item = await original_resample(round_scope, check, **kwargs)
+                if newer:
+                    newer_committed.set()
+                return item
+
+            async def track_registration(*args, **kwargs):
+                if older_sampled.is_set():
+                    newer_registered.set()
+                return await original_register(*args, **kwargs)
+
+            async def skip_dispatch(_scope, _ids):
+                pass
+
+            monkeypatch.setattr(InspectionRound, "resample", track_resample)
+            monkeypatch.setattr(scope.store, "registered_check", track_registration)
+            monkeypatch.setattr(state.handler, "_await_dispatch", skip_dispatch)
+            state.handler.driver.model = SameCheckModel()
+            task = asyncio.create_task(
+                state.handler.on_observations(replace(scope, _sample=sample), observations)
+            )
+            try:
+                async with asyncio.timeout(5):
+                    await newer_attempted.wait()
+                    # 若第二次采集能越过在途的旧采集，先让它完整落账，再放行旧响应。
+                    if newer_registered.is_set():
+                        await newer_committed.wait()
+                    release_older.set()
+                    await task
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+            samples = await _rows(
+                ledger,
+                "SELECT id, status FROM inspection_observations WHERE NOT initial "
+                "ORDER BY recorded_order",
+            )
+            assert [item["status"] for item in samples] == ["abnormal", "healthy"]
+            latest = await scope.store.latest_observations(scope.run)
+            assert latest[1].id == samples[1]["id"] and latest[1].status == "healthy"
+            run = await scope.store.get_run(scope.run.id)
+            assert run.result["rules"][-1]["status"] == "review_evidence_stale_or_mismatched"
+            assert not await _rows(ledger, "SELECT proposal_id FROM remediation_jobs")
+
+    asyncio.run(run())
+
+
+def test_replayed_main_resample_keeps_receipt_and_current_evidence(isolated_serve_dsn):
+    class ReplayModel(ReviewModel):
+        def __init__(self):
+            super().__init__()
+            self.call_ids = iter(("sample-a", "sample-b", "sample-a"))
+            self.tool_receipts = []
+            self.candidate_updates = []
+
+        async def ainvoke(self, messages):
+            if (call_id := next(self.call_ids, None)) is not None:
+                return _call("ReadInspectionCheck", call_id, ordinal=1)
+            reply = await super().ainvoke(messages)
+            [receipt] = reply.tool_calls[0]["args"]["receipts"]
+            for message in messages[2:]:
+                if isinstance(message, ToolMessage):
+                    self.tool_receipts.append(message)
+                if message.type in {"tool", "human"}:
+                    for update in json.loads(message.content).get("candidate_evidence", []):
+                        if update["candidate_id"] == receipt["candidate_id"]:
+                            self.candidate_updates.append(update["observation_ids"])
+                            receipt["observation_ids"] = update["observation_ids"]
+            return reply
+
+    async def run():
+        async with _ledgers(isolated_serve_dsn) as (ledger, other):
+            state = Scenario(ledger, other)
+            await state.prepare()
+            model = ReplayModel()
+            state.handler.driver.model = model
+            finished = await state.execute()
+            first, second, replay = model.tool_receipts
+            assert [item.tool_call_id for item in model.tool_receipts] == [
+                "sample-a",
+                "sample-b",
+                "sample-a",
+            ]
+            assert replay.content == first.content
+            first_id = json.loads(first.content)["id"]
+            second_id = json.loads(second.content)["id"]
+            assert first_id != second_id
+            [initial_candidate] = model.calls[0]["candidates"]
+            readiness_id = initial_candidate["observation_ids"][0]
+            assert model.candidate_updates == [
+                [readiness_id, first_id],
+                [readiness_id, second_id],
+            ]
+            assert finished.result["rules"][-1]["status"] == "proposal_created"
+            assert len(state.kube.sent) == 1
+            [review] = await _rows(
+                ledger, "SELECT observation_ids FROM remediation_inspection_reviews"
+            )
+            assert review["observation_ids"] == [readiness_id, second_id]
+            samples = await _rows(
+                ledger, "SELECT id FROM inspection_observations WHERE NOT initial"
+            )
+            assert {item["id"] for item in samples} == {first_id, second_id}
+            investigation_id = finished.result["investigation"]["id"]
+            requests = await ledger.store.list_tool_requests(investigation_id)
+            assert {item.tool_call_id: item.result["tool_message"] for item in requests} == {
+                first.tool_call_id: first.content,
+                second.tool_call_id: second.content,
+            }
+            task = await ledger.store.get_task(investigation_id)
+            assert task.used_tool_calls == 2
 
     asyncio.run(run())
 
