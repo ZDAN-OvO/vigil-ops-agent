@@ -268,12 +268,15 @@ class DelegationMiddleware(AgentMiddleware):
             remaining = max(
                 0, runtime.maximum - len(await ctx.store.list_delegations(ctx.investigation_id))
             )
+            budget = ctx.budget.remaining()
             tools = [
                 tool.model_copy(
                     update={
                         "description": (
                             f"{tool.description}\n本次调查还能接收 {remaining} 个委派，"
                             f"同批最多并行 {runtime.concurrent} 个。"
+                            f"主子共享用量，目前还剩 {budget['tool_calls']} 次工具调用和"
+                            f" {budget['model_calls']} 次模型调用。"
                             "多个独立委派请放在同一条只包含 task 的回复中。"
                         )
                     }
