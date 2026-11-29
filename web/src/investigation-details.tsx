@@ -1,6 +1,6 @@
 import { Collapsible } from "@base-ui/react/collapsible";
 import { type ReactNode, useCallback, useLayoutEffect, useRef, useState } from "react";
-import type { ObservationEvent } from "./api";
+import type { ObservationEvent, PublicDelegation } from "./api";
 import type {
   EvidenceEvent, Hypothesis, InvestigationProcess, ObservationLookup, SkillEvent,
 } from "./conversation-projection";
@@ -40,6 +40,7 @@ function describeObservation(event: ObservationEvent, finished?: boolean) {
 export interface ObservationJump {
   key: string;
   origin: HTMLButtonElement;
+  returnLabel?: string;
   evidence?: { statement?: string; relation?: EvidenceEvent["relation"]; rationale: string };
 }
 
@@ -105,7 +106,7 @@ function Observation({ event, jump, dismissJump, finished, openProcess }: JumpPr
             <p><RelationStamp relation={jump.evidence.relation} /> {jump.evidence.rationale}</p>
           </div>}
           <button type="button" className="source-link" onClick={returnToReference}>
-            {jump.evidence ? "返回依据" : "返回卡片引用"}
+            {jump.returnLabel ?? (jump.evidence ? "返回依据" : "返回卡片引用")}
           </button>
         </div>}
         <dl className="investigation-fields">
@@ -198,6 +199,45 @@ export function ProcessDetails({ process, jump, dismissJump }: JumpProps & {
       </div>
     </details>
     {notices.length > 0 && <ul className="process-notices">{notices}</ul>}
+  </section>;
+}
+
+const delegationStates = {
+  pending: ["待执行", "dim"], running: ["执行中", "gold"],
+  succeeded: ["已完成", "ok"], failed: ["失败", "danger"],
+};
+
+export function DelegationDetails({ delegations, observationFor, reveal }: {
+  delegations: PublicDelegation[];
+  observationFor: (id: string) => string | undefined;
+  reveal: RevealObservation;
+}) {
+  return <section className="investigation-process">
+    <details className="process-fold">
+      <summary>委派调查 <Stamp>{delegations.length} 项</Stamp></summary>
+      <div className="process-items">
+        {delegations.map((delegation) => {
+          const [state, color] = delegationStates[delegation.status];
+          return <section key={delegation.id} className="delegation-details">
+            <header><h2>{delegation.objective}</h2><Stamp className={color}>{state}</Stamp></header>
+            <dl className="investigation-fields">
+              <Detail label="模型">{delegation.model || "未记录"}</Detail>
+              <Detail label="Skill">{delegation.skills.join("、") || "未记录"}</Detail>
+              <Detail label="观测">{delegation.observation_ids.length
+                ? <ul className="delegation-observations">{delegation.observation_ids.map((id) => {
+                  const key = observationFor(id);
+                  return <li key={id}>{key === undefined
+                    ? <span>{id} · 观测不可回查</span>
+                    : <button type="button" className="source-link" onClick={(click) => reveal({
+                      key, origin: click.currentTarget, returnLabel: "返回委派观测引用",
+                    })}>查看观测 {id}</button>}</li>;
+                })}</ul>
+                : "无关联观测"}</Detail>
+            </dl>
+          </section>;
+        })}
+      </div>
+    </details>
   </section>;
 }
 

@@ -217,6 +217,12 @@ class Delegation(Contract):
     started_at: AwareDatetime
     finished_at: AwareDatetime | None = None
     created_at: AwareDatetime | None = None
+    parent_tool_call_id: str | None = None
+    execution_started_at: AwareDatetime | None = None
+    model: str | None = None
+    failure_code: str | None = None
+    tool_result: str | None = None
+    observation_ids: list[str] = Field(default_factory=list)
 
 
 class HypothesisEvidence(Contract):
