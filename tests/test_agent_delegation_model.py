@@ -131,6 +131,15 @@ def test_takeover_keeps_gateway_model_recorded_before_delegation_finishes(
     async def run():
         toolbox = GatedToolbox(block=lambda _key: True)
         calls = []
+        scoped_publications = []
+        original_record = Store.record_delegation_model
+
+        async def track_model_transaction(store, delegation_id, model):
+            if model == "gateway-actual":
+                scoped_publications.append(store._bound_conn is not None)
+            await original_record(store, delegation_id, model)
+
+        monkeypatch.setattr(Store, "record_delegation_model", track_model_transaction)
 
         async def respond(request):
             payload = json.loads(request.content)
@@ -220,6 +229,7 @@ def test_takeover_keeps_gateway_model_recorded_before_delegation_finishes(
                             await task
                         (finished,) = await store.list_delegations(inv)
                         assert calls == ["first", "held"]
+                        assert scoped_publications == [True]
                         assert first.status is DelegationStatus.RUNNING
                         assert first.model == active.model == finished.model == "gateway-actual"
                         assert finished.failure_code == "interrupted"

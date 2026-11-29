@@ -38,6 +38,13 @@ class GatewayChatOpenAI(ChatOpenAI):
         else:
             return result
         ctx, delegation_id = CURRENT_CONTEXT.get(), CURRENT_DELEGATION.get()
-        if ctx is not None and delegation_id is not None and isinstance(model, str):
-            await ctx.store.record_delegation_model(delegation_id, model)
+        if (
+            ctx is not None
+            and delegation_id is not None
+            and isinstance(model, str)
+            and model.strip()
+        ):
+            # 由运行作用域统一校验它负责的租约。
+            async with ctx.ledger() as (ledger, _):
+                await ledger.record_delegation_model(delegation_id, model)
         return result
