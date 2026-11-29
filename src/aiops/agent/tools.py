@@ -191,7 +191,7 @@ async def _prepare_request(
     call_id = str(runtime.tool_call_id or "")
     if not call_id:
         return ctx, "", _error("missing_tool_call_id", "工具调用缺少 ID，不能登记请求")
-    if delegation_id := CURRENT_DELEGATION.get():
+    if ctx.scope is not None and (delegation_id := CURRENT_DELEGATION.get()):
         call_id = delegated_call_id(delegation_id, call_id)
     existing = await ctx.store.get_tool_request(ctx.investigation_id, call_id)
     if existing is not None:
@@ -412,7 +412,9 @@ async def _run_read(
     ctx = runtime.context
     raw_id = str(runtime.tool_call_id or "")
     delegation_id = CURRENT_DELEGATION.get()
-    ledger_id = delegated_call_id(delegation_id, raw_id) if delegation_id else raw_id
+    ledger_id = raw_id
+    if ctx.scope is not None and delegation_id:
+        ledger_id = delegated_call_id(delegation_id, raw_id)
     repeated = await _find_repeated_request(ctx, tool_name, request, ledger_id)
     if (
         repeated is not None

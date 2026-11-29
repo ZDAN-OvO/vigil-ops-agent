@@ -98,15 +98,18 @@ class SkillReadMiddleware(AgentMiddleware):
                 raise RunCancelled("任务收到取消请求")
             args = request.tool_call.get("args") or {}
             ctx, call_id, cached = await _prepare_request(request.runtime, "read_file", args)
+            reply_id = str(request.runtime.tool_call_id or "")
             if cached is not None:
                 try:
                     payload = json.loads(cached)
                     if isinstance(payload, dict) and payload.get("type") == "tool":
-                        return ToolMessage.model_validate(payload)
+                        return ToolMessage.model_validate(payload).model_copy(
+                            update={"tool_call_id": reply_id}
+                        )
                 except ValueError:
                     pass
                 return ToolMessage(
-                    content=cached, name="read_file", tool_call_id=call_id, status="error"
+                    content=cached, name="read_file", tool_call_id=reply_id, status="error"
                 )
             spec = self._match(args.get("file_path")) if ctx.scope is not None else None
             capture = _SkillRead(validate_path(args["file_path"])) if spec is not None else None
@@ -126,7 +129,7 @@ class SkillReadMiddleware(AgentMiddleware):
                 result = ToolMessage(
                     content=f"Skill 文件读取失败：{exc.__class__.__name__}",
                     name="read_file",
-                    tool_call_id=call_id,
+                    tool_call_id=reply_id,
                     status="error",
                 )
             finally:
