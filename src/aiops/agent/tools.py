@@ -28,8 +28,9 @@ from aiops.actions.executor import AutoExecutionError
 from aiops.actions.rollout_undo import ActionError
 from aiops.agent.budget import BudgetExhausted, WriteReserveUnavailable
 from aiops.agent.context import AgentContext
-from aiops.agent.delegation import CURRENT_DELEGATION
+from aiops.agent.delegation import CURRENT_DELEGATION, delegated_call_id
 from aiops.agent.errors import UngroundedAction
+from aiops.agent.middleware import RunCancelled, cancel_requested
 from aiops.agent.schemas import (
     AssessEvidenceArgs,
     HypothesisOperation,
@@ -190,6 +191,8 @@ async def _prepare_request(
     call_id = str(runtime.tool_call_id or "")
     if not call_id:
         return ctx, "", _error("missing_tool_call_id", "工具调用缺少 ID，不能登记请求")
+    if delegation_id := CURRENT_DELEGATION.get():
+        call_id = delegated_call_id(delegation_id, call_id)
     existing = await ctx.store.get_tool_request(ctx.investigation_id, call_id)
     if existing is not None:
         if ctx.scope is not None and (
@@ -241,8 +244,10 @@ async def _prepare_request(
             )
         return ctx, call_id, cached
     exhausted = None
-    async with ctx.ledger() as (ledger, tx):
-        await ledger.start_tool_request(
+
+    async def register(ledger, tx):
+        nonlocal exhausted, message
+        inserted = await ledger.start_tool_request(
             ToolRequest(
                 investigation_id=ctx.investigation_id,
                 tool_call_id=call_id,
@@ -252,6 +257,9 @@ async def _prepare_request(
                 started_at=datetime.now(UTC),
             )
         )
+        if inserted is False:
+            message = _error("request_in_flight", "同一请求正在执行，请等待已登记的回执。")
+            return
         if tx is not None and tool_name in READ_TOOL_KEYS:
             await tx.append_event(
                 "tool_call",
@@ -288,11 +296,12 @@ async def _prepare_request(
                 if tool_name in READ_TOOL_KEYS
                 else None,
             )
-    if exhausted is not None:
-        if ctx.scope is not None:
-            raise exhausted
-        return ctx, call_id, message
-    return ctx, call_id, None
+
+    message = None
+    await ctx.commit_usage(register)
+    if exhausted is not None and ctx.scope is not None:
+        raise exhausted
+    return ctx, call_id, message
 
 
 async def _retire_unlinked_action(ctx: AgentContext, request: ToolRequest) -> str:
@@ -401,9 +410,10 @@ async def _run_read(
     runtime: ToolRuntime[AgentContext], *, tool_name: str, request: QueryRequest
 ) -> str:
     ctx = runtime.context
-    repeated = await _find_repeated_request(
-        ctx, tool_name, request, str(runtime.tool_call_id or "")
-    )
+    raw_id = str(runtime.tool_call_id or "")
+    delegation_id = CURRENT_DELEGATION.get()
+    ledger_id = delegated_call_id(delegation_id, raw_id) if delegation_id else raw_id
+    repeated = await _find_repeated_request(ctx, tool_name, request, ledger_id)
     if (
         repeated is not None
         and isinstance(repeated.result, dict)
@@ -411,10 +421,33 @@ async def _run_read(
     ):
         cached = repeated.result.get("tool_message")
         if cached:
+            if ctx.scope is not None and delegation_id and raw_id:
+                # 保留复用来源供接管者读取，已发送请求的预扣保持原值。
+                async with ctx.ledger() as (ledger, _):
+                    inserted = await ledger.start_tool_request(
+                        ToolRequest(
+                            investigation_id=ctx.investigation_id,
+                            tool_call_id=ledger_id,
+                            tool=tool_name,
+                            arguments=request.model_dump(),
+                            state=ToolRequestState.RUNNING,
+                            started_at=datetime.now(UTC),
+                        )
+                    )
+                    if inserted:
+                        await ledger.finish_tool_request(
+                            ctx.investigation_id,
+                            ledger_id,
+                            state=repeated.state,
+                            result=repeated.result,
+                            error_code=repeated.error_code,
+                        )
             return str(cached)
     ctx, call_id, cached = await _prepare_request(runtime, tool_name, request.model_dump())
     if cached is not None:
         return cached
+    if ctx.scope is not None and await cancel_requested(ctx):
+        raise RunCancelled("任务收到取消请求")
     await ctx.ensure_active()
     query_scope = _query_scope(ctx, request)
     try:
@@ -445,7 +478,7 @@ async def _run_read(
     record_id = f"{ctx.investigation_id}:{call_id}"
     observation_id = f"obs-{uuid.uuid4().hex[:12]}"
     payload: dict[str, Any] = {
-        "tool_call_id": call_id,
+        "tool_call_id": raw_id,
         "observation_id": observation_id if result.error is None else None,
         "tool": tool_name,
         "status": status.value,
@@ -1576,7 +1609,7 @@ async def request_action(
         "reasons": decision.reasons,
         "expires_at": expires.isoformat() if expires else None,
     }
-    async with ctx.ledger() as (ledger, tx):
+    async with ctx.budget.lock, ctx.ledger() as (ledger, tx):
         await _finish_request(
             replace(ctx, store=ledger, active_transaction=tx),
             call_id,

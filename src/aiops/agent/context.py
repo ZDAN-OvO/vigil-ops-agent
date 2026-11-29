@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -36,10 +37,8 @@ class Progress:
     budget_nudged: bool = False
     ungrounded_actions: int = 0
     result_event: SessionEvent | None = None
-    # 本期同一任务按批内顺序串行执行工具，不为跨任务或跨批次引入并行调度。
+    # 普通主工具与混合批次仍串行。
     tool_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
-    # 同一调查同时只允许一个只读委派运行。
-    delegation_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     skill_read_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
 
     def record(self, event: str) -> None:
@@ -73,6 +72,39 @@ class AgentContext:
         else:
             async with self.scope.transaction() as tx:
                 yield tx.ledger, tx
+
+    async def commit_usage[T](
+        self, operation: Callable[[Store, RunTransaction | None], Awaitable[T]]
+    ) -> T:
+        """先锁用量再拿租约行锁，等待提交结果后才决定是否回滚内存计数。"""
+        async with self.budget.lock:
+            if self.scope is None:
+                return await operation(self.store, None)
+
+            async def commit() -> T:
+                counts = self.budget.used_model_calls, self.budget.used_tool_calls
+                try:
+                    async with self.ledger() as (ledger, tx):
+                        return await operation(ledger, tx)
+                except BaseException:
+                    self.budget.used_model_calls, self.budget.used_tool_calls = counts
+                    raise
+
+            task = asyncio.create_task(commit())
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                # 已开始提交的预扣必须知道结果。取消会阻止后续发送。
+                while not task.done():
+                    try:
+                        await asyncio.shield(task)
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception:
+                        break
+                if not task.cancelled():
+                    task.exception()
+                raise
 
     async def ensure_active(self) -> None:
         if self.scope is not None:

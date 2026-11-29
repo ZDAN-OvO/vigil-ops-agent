@@ -78,8 +78,9 @@ TOOL_GUIDE = """可用工具：
 - assess_evidence(links, hypothesis_updates)：把 observation 关联到假设（supporting/refuting/
   neutral），并写依据；动作依据必须先在这里标成 supporting。
 - request_action(...)：提交受控动作；会经过规则判定、必要时人工审批，并返回结构化反馈。
-- task(description, subagent_type)：把边界明确的只读调查交给子 Agent；同一调查同时只运行
-  一个，子 Agent 共享预算且不能写操作。它返回的发现需要你自己转述并引用。
+- task(description, subagent_type)：按需委派边界明确的只读调查。多个独立委派放在同一条
+  只含 task 的回复。子 Agent 与主调查共享预算，剩余额度不足时收窄目标。
+  子 Agent 返回的发现需要你自己转述并引用。
 selector 是 Kubernetes 标签选择器（如 app=frontend）；留空表示命名空间内全部对象。
 runbook 的 id 只能引用本次实际返回的条目。
 """
