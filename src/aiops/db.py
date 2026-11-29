@@ -1503,6 +1503,9 @@ class Store:
 
     async def create_delegation(self, delegation: Delegation) -> None:
         async with self._ledger_connection(delegation.investigation_id) as conn:
+            await self._require_delegation_observations(
+                conn, delegation.investigation_id, delegation.observation_ids
+            )
             await conn.execute(
                 """
                 INSERT INTO delegations (
@@ -1528,6 +1531,21 @@ class Store:
                     delegation.observation_ids,
                 ),
             )
+
+    async def _require_delegation_observations(
+        self,
+        conn: psycopg.AsyncConnection,
+        investigation_id: str,
+        observation_ids: Sequence[str] | None,
+    ) -> None:
+        if not observation_ids:
+            return
+        cursor = await conn.execute(
+            "SELECT id FROM observations WHERE investigation_id = %s AND id = ANY(%s)",
+            (investigation_id, list(observation_ids)),
+        )
+        if {row["id"] for row in await cursor.fetchall()} != set(observation_ids):
+            raise ValueError("委派的观测引用不存在或不属于本次调查")
 
     async def mark_delegation_running(
         self, delegation_id: str, execution_started_at: datetime
@@ -1558,7 +1576,20 @@ class Store:
         observation_ids: Sequence[str] | None = None,
     ) -> None:
         async with self._ledger_connection(reference=("delegations", delegation_id)) as conn:
-            cursor = await conn.execute(
+            # 首次收尾写入重放回执。并发或重复收尾保留同一个已提交终态。
+            row = await (
+                await conn.execute(
+                    "SELECT investigation_id FROM delegations "
+                    "WHERE id = %s AND status IN ('pending', 'running') FOR UPDATE",
+                    (delegation_id,),
+                )
+            ).fetchone()
+            if row is None:
+                return
+            await self._require_delegation_observations(
+                conn, row["investigation_id"], observation_ids
+            )
+            await conn.execute(
                 """
                 UPDATE delegations
                    SET status = %s, result_summary = %s, skills = %s, finished_at = %s,
@@ -1578,8 +1609,6 @@ class Store:
                     delegation_id,
                 ),
             )
-            if cursor.rowcount != 1:
-                raise LookupError(f"委派调查不存在：{delegation_id}")
 
     async def get_delegation_by_parent_call(
         self, investigation_id: str, parent_tool_call_id: str
