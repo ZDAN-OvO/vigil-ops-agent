@@ -5,9 +5,11 @@ import json
 import socket
 from contextlib import suppress
 from dataclasses import replace
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Event, Thread
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from db_env import DSN
@@ -25,9 +27,14 @@ from langgraph.checkpoint.memory import InMemorySaver
 from test_agent_conversation import case, enqueue
 
 from aiops.agent import engine, tools
+from aiops.agent.budget import BudgetLedger
+from aiops.agent.context import AgentContext, Progress
 from aiops.agent.schemas import ReportDraft
-from aiops.contracts import ObservationStatus, ToolError
+from aiops.contracts import InvestigationTask, ObservationStatus, TaskPhase, ToolError, ToolResult
+from aiops.db import Store
 from aiops.investigation.toolbox import Toolbox
+from aiops.sessions.models import SessionEvent
+from aiops.sessions.projection import project_session_event
 from aiops.tools.knowledge_mcp import KnowledgeMCPClient
 from aiops.tools.registry import build_registry, read_only_names, tool_name
 
@@ -55,6 +62,7 @@ QUERY = {
     "service": "paymentservice",
     "top_k": 5,
 }
+PUBLIC_CHUNK_ID = "a6ba7f87-8ce9-4750-80fe-c65c1628acaf"
 
 
 @pytest.fixture
@@ -151,6 +159,204 @@ def test_mcp_streamable_http_contract(mcp_fixture):
             == mcp_fixture.replies[SEARCH]
         )
         assert mcp_fixture.calls == [(SEARCH, QUERY), (GET, args), (SEARCH, {"query": "未知业务"})]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "args", "public_scope", "status"),
+    [
+        (SEARCH, QUERY, QUERY, "ok"),
+        (
+            SEARCH,
+            {"query": "支付失败\nAuthorization: Bearer fixture-auth-value"},
+            {"criteria_withheld": True},
+            "ok",
+        ),
+        (
+            SEARCH,
+            {"query": '支付失败 {"api_key": ["first-fixture", "second-fixture"]}'},
+            {"criteria_withheld": True},
+            "ok",
+        ),
+        (
+            SEARCH,
+            {"query": "支付失败 DSN=host=fixture-host dbname=private-db"},
+            {"criteria_withheld": True},
+            "ok",
+        ),
+        (
+            SEARCH,
+            {"query": r'支付失败 路径 "C:\Users\fixture\private folder\settings.yaml"'},
+            {"criteria_withheld": True},
+            "ok",
+        ),
+        (
+            SEARCH,
+            {"query": r"支付失败日志位于\\fixture-server\share\logs"},
+            {"criteria_withheld": True},
+            "ok",
+        ),
+        (
+            SEARCH,
+            {"query": "支付失败日志:/data/vigil/logs"},
+            {"criteria_withheld": True},
+            "ok",
+        ),
+        (SEARCH, {"query": "支付失败如何处理？"}, {"query": "支付失败如何处理？"}, "ok"),
+        (
+            SEARCH,
+            {"query": "支付手册 https://docs.example.org/payments/help"},
+            {"query": "支付手册 https://docs.example.org/payments/help"},
+            "ok",
+        ),
+        (
+            GET,
+            {"chunk_id": PUBLIC_CHUNK_ID},
+            {"chunk_id": PUBLIC_CHUNK_ID},
+            "ok",
+        ),
+        (
+            GET,
+            {"chunk_id": PUBLIC_CHUNK_ID.upper()},
+            {"chunk_id": PUBLIC_CHUNK_ID.upper()},
+            "ok",
+        ),
+        (GET, {"chunk_id": "sk-fixture-opaque-key"}, {"criteria_withheld": True}, "empty"),
+        (GET, {"chunk_id": "fixture-unlabeled-value"}, {"criteria_withheld": True}, "empty"),
+        (
+            "knowledge_list_runbooks",
+            {"query": "旧手册内部关键词", "service": "paymentservice"},
+            {"service": "paymentservice", "criteria_withheld": True},
+            "empty",
+        ),
+        (
+            "prometheus_query_range",
+            {"expression": 'up{job="internal-metric"}', "lookback_seconds": 60, "step_seconds": 5},
+            {"lookback_seconds": 60, "step_seconds": 5, "criteria_withheld": True},
+            "ok",
+        ),
+    ],
+    ids=[
+        "search-filters",
+        "search-auth-withheld",
+        "search-api-key-withheld",
+        "search-dsn-withheld",
+        "search-path-withheld",
+        "search-unc-path-withheld",
+        "search-mount-path-withheld",
+        "search-no-defaults",
+        "search-public-url",
+        "chunk-uuid",
+        "chunk-uppercase-uuid",
+        "chunk-secret-withheld",
+        "chunk-untrusted-withheld",
+        "legacy-runbook",
+        "promql",
+    ],
+)
+def test_tool_call_events_project_knowledge_scope(
+    tmp_path, mcp_fixture, tool_name, args, public_scope, status
+):
+    async def run():
+        incident, investigation = build(
+            {"incident": "inc-event", "investigation": "inv-event"}, namespace="shop"
+        )
+        store = AsyncMock(spec=Store)
+        store.get_tool_request.return_value = None
+        store.list_tool_requests.return_value = []
+        store.start_tool_request.return_value = True
+        task = InvestigationTask(
+            investigation_id=investigation.id,
+            phase=TaskPhase.RUNNING,
+            runtime_version="test",
+            calendar_started_at=datetime.now(UTC),
+        )
+        store.get_task.return_value = task
+        events = []
+
+        async def append_event(kind, payload):
+            events.append(
+                SessionEvent(
+                    type=kind,
+                    session_id="fixture-session",
+                    seq=len(events) + 1,
+                    ts=datetime.now(UTC),
+                    turn_id="fixture-turn",
+                    payload=payload,
+                )
+            )
+
+        tx = SimpleNamespace(
+            ledger=store, turn=SimpleNamespace(lane="main"), append_event=append_event
+        )
+        ctx = AgentContext(
+            store=store,
+            incident=incident,
+            investigation_id=investigation.id,
+            window=incident.time_range,
+            budget=BudgetLedger.restore(
+                store=store,
+                investigation_id=investigation.id,
+                budget=investigation.budget,
+                task=task,
+            ),
+            executor=None,
+            runtime_path=tmp_path,
+            max_observation_chars=4000,
+            tool_timeout_seconds=5,
+            model_reserve_seconds=0,
+            progress=Progress(),
+            scope=SimpleNamespace(ensure_active=AsyncMock()),
+            active_transaction=tx,
+            toolbox=Toolbox(
+                SimpleNamespace(
+                    query_range=AsyncMock(
+                        return_value=ToolResult(
+                            tool_call_id="prometheus-fixture",
+                            source="prometheus",
+                            query={},
+                            time_range=incident.time_range,
+                            collected_at=datetime.now(UTC),
+                            data={"series": [{"points": [[0, 1]]}]},
+                        )
+                    )
+                ),
+                None,
+                runbooks=SimpleNamespace(list_runbooks=AsyncMock(return_value=[])),
+                knowledge_mcp=client(mcp_fixture),
+            ),
+        )
+        if tool_name == SEARCH:
+            mcp_fixture.replies[SEARCH] = {
+                "status": "ok",
+                "hits": [{**HIT, "chunk_id": PUBLIC_CHUNK_ID}],
+            }
+        elif tool_name == GET:
+            mcp_fixture.replies[GET] = (
+                {"status": "ok", "chunk": {**HIT, **args}}
+                if status == "ok"
+                else {"status": "denied", "code": "not_found", "chunk": None}
+            )
+        tool_runtime = SimpleNamespace(context=ctx, tool_call_id="fixture-call")
+        await getattr(tools, tool_name).coroutine(**args, runtime=tool_runtime)
+        if tool_name in {SEARCH, GET}:
+            assert mcp_fixture.calls == [(tool_name, args)]
+        started, completed = events
+        assert started.type == completed.type == "tool_call"
+        assert started.payload["id"] == completed.payload["id"]
+        assert [event.payload["status"] for event in events] == ["running", status]
+        expected = {"cluster": "vigil-lab", "namespace": "shop", **public_scope}
+        for event in events:
+            assert event.payload["query_scope"] == expected
+            assert project_session_event(event)["query_scope"] == expected
+        if tool_name in {SEARCH, GET} and status == "ok":
+            public_event = project_session_event(completed)
+            is_search = tool_name == SEARCH
+            assert public_event["summary"] == (
+                "找到 1 条知识库参考" if is_search else "已回查知识库参考"
+            )
+            assert json.loads(public_event["observation"]) == mcp_fixture.replies[tool_name]
 
     asyncio.run(run())
 

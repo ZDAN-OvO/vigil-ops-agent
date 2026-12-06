@@ -11,6 +11,7 @@ tool_call_id)` 重放时直接返回已保存的结果，不重复计数、不�
 from __future__ import annotations
 
 import json
+import re
 import time
 import uuid
 from dataclasses import replace
@@ -67,7 +68,12 @@ from aiops.investigation.toolbox import (
     observation,
 )
 from aiops.sessions.models import LeaseLost
-from aiops.sessions.projection import project_action_result, project_payload, public_resource_name
+from aiops.sessions.projection import (
+    project_action_result,
+    project_payload,
+    project_text,
+    public_resource_name,
+)
 from aiops.tools.base import ToolContext
 from aiops.tools.knowledge_mcp import KnowledgeType
 
@@ -85,6 +91,14 @@ READ_TOOLS = (
 )
 
 READ_TOOL_KEYS = frozenset(name.replace("_", ".", 1) for name in READ_TOOLS)
+
+# 补充通用文本投影未覆盖的绝对路径，例如 UNC 路径和自定义挂载目录。
+_QUERY_LOCAL_PATH = re.compile(
+    r"(?<![a-z0-9+.-])[a-z]:[\\/]|\\\\[^\s\\]+\\"
+    r"|(?<![\w./])/(?!/)[^\s/]|(?<![\w.:/])//[^\s/]",
+    re.I | re.ASCII,
+)
+_KB_CHUNK_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
 
 TERMINAL_LEDGER_STATES = frozenset(
     {
@@ -128,7 +142,25 @@ def _query_scope(ctx: AgentContext, request: QueryRequest) -> dict[str, Any]:
     elif request.tool in {"knowledge.list_runbooks", "knowledge.search"}:
         if service := public_resource_name(request.selector):
             scope["service"] = service
-        if request.expression or (request.selector and "service" not in scope):
+        elif request.selector:
+            scope["criteria_withheld"] = True
+        if isinstance(request, KnowledgeSearchRequest):
+            query = project_text(request.expression)
+            # 通用投影可能只遮盖多值凭据或带空格路径的一部分，识别后隐藏整条问题。
+            if query != request.expression or _QUERY_LOCAL_PATH.search(request.expression):
+                scope["criteria_withheld"] = True
+            elif query:
+                scope["query"] = query
+            scope.update(
+                request.model_dump(include={"knowledge_types", "top_k"}, exclude_none=True)
+            )
+        elif request.expression:
+            scope["criteria_withheld"] = True
+    elif request.tool == "knowledge.get_chunk":
+        # 知识库返回标准 UUID，保留原样。任意文本不能作为事件中的块标识公开。
+        if _KB_CHUNK_ID.fullmatch(request.involved_name):
+            scope["chunk_id"] = request.involved_name
+        elif request.involved_name:
             scope["criteria_withheld"] = True
     elif request.tool == "knowledge.get_runbook":
         if runbook_id := public_resource_name(request.involved_name.strip()):
