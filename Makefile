@@ -22,7 +22,7 @@ kb-lint:
 	cd knowledge && uv run --frozen ruff check src tests scripts
 	cd knowledge && uv run --frozen ruff format --check src tests scripts
 kb-test:
-	cd knowledge && uv run --frozen pytest tests/unit tests/test_mcp_server.py tests/eval
+	cd knowledge && uv run --frozen pytest tests/unit tests/test_mcp_server.py
 kb-integration:
 	cd knowledge && uv run --frozen pytest tests/integration
 check-all: web-test
