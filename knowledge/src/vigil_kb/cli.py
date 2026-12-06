@@ -12,6 +12,8 @@ from pydantic import ValidationError
 
 from vigil_kb.config import Settings
 from vigil_kb.db import Database
+from vigil_kb.eval.cli import execute as execute_eval
+from vigil_kb.eval.cli import register_commands as register_eval_commands
 from vigil_kb.indexes import build_indexes
 from vigil_kb.lifecycle import Lifecycle
 from vigil_kb.mcp_server import create_app
@@ -53,6 +55,7 @@ def argument_parser() -> argparse.ArgumentParser:
     switch.add_argument("set_id", type=UUID)
     cancel = commands.add_parser("abort-backfill", help="放弃候选集合并停止后续发布双写")
     cancel.add_argument("set_id", type=UUID)
+    register_eval_commands(commands.add_parser("eval", help="运行独立知识库评测"))
     return parser
 
 
@@ -140,6 +143,8 @@ async def run(args: argparse.Namespace, settings: Settings) -> None:
 
 def main() -> None:
     args = argument_parser().parse_args()
+    if args.command == "eval":
+        raise SystemExit(execute_eval(args))
     try:
         # psycopg 异步连接在 Windows 也需要 selector。
         asyncio.run(run(args, Settings()), loop_factory=asyncio.SelectorEventLoop)
