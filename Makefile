@@ -16,6 +16,15 @@ web-test: web-build
 	uv run --frozen python tests/web/browser_cases.py
 test: web-build
 	uv run --frozen pytest
+
+.PHONY: kb-lint kb-test kb-integration
+kb-lint:
+	cd knowledge && uv run --frozen ruff check src tests scripts
+	cd knowledge && uv run --frozen ruff format --check src tests scripts
+kb-test:
+	cd knowledge && uv run --frozen pytest tests/unit tests/test_mcp_server.py tests/eval
+kb-integration:
+	cd knowledge && uv run --frozen pytest tests/integration
 check-all: web-test
 	$(MAKE) format
 	$(MAKE) lint

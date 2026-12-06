@@ -1,0 +1,345 @@
+{
+  "tools": [
+    {
+      "name": "knowledge_search",
+      "description": "检索当前已发布且在调用方权限内的业务知识。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4000
+          },
+          "knowledge_types": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "business_knowledge",
+                "operation_constraint",
+                "runbook",
+                "incident_postmortem"
+              ]
+            },
+            "minItems": 1
+          },
+          "service": {
+            "type": "string",
+            "minLength": 1
+          },
+          "top_k": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 20,
+            "default": 5
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "status": {
+                "const": "ok"
+              },
+              "hits": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/hit"
+                },
+                "minItems": 1
+              }
+            },
+            "required": [
+              "status",
+              "hits"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "status": {
+                "const": "no_match"
+              },
+              "hits": {
+                "type": "array",
+                "maxItems": 0
+              }
+            },
+            "required": [
+              "status",
+              "hits"
+            ],
+            "additionalProperties": false
+          }
+        ],
+        "$defs": {
+          "hit": {
+            "type": "object",
+            "properties": {
+              "content": {
+                "type": "string",
+                "minLength": 1
+              },
+              "document_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "version_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "chunk_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "source": {
+                "type": "string",
+                "minLength": 1
+              },
+              "section_or_page": {
+                "type": "string",
+                "minLength": 1
+              },
+              "knowledge_type": {
+                "type": "string",
+                "enum": [
+                  "business_knowledge",
+                  "operation_constraint",
+                  "runbook",
+                  "incident_postmortem"
+                ]
+              },
+              "environment": {
+                "type": "string",
+                "minLength": 1
+              },
+              "effective_from": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "format": "date-time"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "effective_to": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "format": "date-time"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "review_status": {
+                "const": "approved"
+              },
+              "score": {
+                "type": "number"
+              },
+              "retrieved_at": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "evidence_eligible": {
+                "const": false
+              }
+            },
+            "required": [
+              "content",
+              "document_id",
+              "version_id",
+              "chunk_id",
+              "source",
+              "section_or_page",
+              "knowledge_type",
+              "environment",
+              "effective_from",
+              "effective_to",
+              "review_status",
+              "score",
+              "retrieved_at",
+              "evidence_eligible"
+            ],
+            "additionalProperties": false
+          }
+        }
+      }
+    },
+    {
+      "name": "knowledge_get_chunk",
+      "description": "按块 ID 回查，重新校验当前版本、权限、审核和有效期。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "chunk_id": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "chunk_id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "status": {
+                "const": "ok"
+              },
+              "chunk": {
+                "$ref": "#/$defs/hit"
+              }
+            },
+            "required": [
+              "status",
+              "chunk"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "status": {
+                "const": "denied"
+              },
+              "code": {
+                "type": "string",
+                "enum": [
+                  "not_found",
+                  "access_denied",
+                  "deleted",
+                  "stale_version",
+                  "not_approved",
+                  "not_effective"
+                ]
+              },
+              "chunk": {
+                "type": "null"
+              }
+            },
+            "required": [
+              "status",
+              "code",
+              "chunk"
+            ],
+            "additionalProperties": false
+          }
+        ],
+        "$defs": {
+          "hit": {
+            "type": "object",
+            "properties": {
+              "content": {
+                "type": "string",
+                "minLength": 1
+              },
+              "document_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "version_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "chunk_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "source": {
+                "type": "string",
+                "minLength": 1
+              },
+              "section_or_page": {
+                "type": "string",
+                "minLength": 1
+              },
+              "knowledge_type": {
+                "type": "string",
+                "enum": [
+                  "business_knowledge",
+                  "operation_constraint",
+                  "runbook",
+                  "incident_postmortem"
+                ]
+              },
+              "environment": {
+                "type": "string",
+                "minLength": 1
+              },
+              "effective_from": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "format": "date-time"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "effective_to": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "format": "date-time"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "review_status": {
+                "const": "approved"
+              },
+              "score": {
+                "type": "number"
+              },
+              "retrieved_at": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "evidence_eligible": {
+                "const": false
+              }
+            },
+            "required": [
+              "content",
+              "document_id",
+              "version_id",
+              "chunk_id",
+              "source",
+              "section_or_page",
+              "knowledge_type",
+              "environment",
+              "effective_from",
+              "effective_to",
+              "review_status",
+              "score",
+              "retrieved_at",
+              "evidence_eligible"
+            ],
+            "additionalProperties": false
+          }
+        }
+      }
+    }
+  ]
+}

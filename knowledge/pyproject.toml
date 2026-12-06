@@ -1,0 +1,43 @@
+[project]
+name = "vigil-kb"
+version = "0.1.0"
+description = "Vigil 独立业务知识库"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+  "httpx>=0.28,<1",
+  "loguru>=0.7,<1",
+  "markdown-it-py>=3,<5",
+  "mcp>=1.28,<2",
+  "psycopg[binary]>=3.2,<4",
+  "pydantic>=2.10,<3",
+  "pydantic-settings>=2.10,<3",
+  "pypdf>=6,<8",
+  "starlette>=0.46,<2",
+  "uvicorn>=0.35,<1",
+]
+
+[project.optional-dependencies]
+mineru = ["mineru==4.3.0"]
+
+[project.scripts]
+vigil-kb = "vigil_kb.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8,<10", "pytest-asyncio>=1,<2", "ruff>=0.13,<1"]
+
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]

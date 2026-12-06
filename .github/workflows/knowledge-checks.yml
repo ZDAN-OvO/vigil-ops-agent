@@ -1,0 +1,56 @@
+name: knowledge-checks
+
+on:
+  pull_request:
+    paths:
+      - 'knowledge/**'
+      - 'Makefile'
+      - '.github/workflows/knowledge-checks.yml'
+  push:
+    branches: [main, 'ci/**']
+    paths:
+      - 'knowledge/**'
+      - 'Makefile'
+      - '.github/workflows/knowledge-checks.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: knowledge-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  knowledge-checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      KB_TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:5432/vigil_kb_integration
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.7-pg17
+        env:
+          POSTGRES_DB: vigil_kb_integration
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d vigil_kb_integration"
+          --health-interval 3s
+          --health-timeout 3s
+          --health-retries 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: knowledge/uv.lock
+      - name: 同步独立知识库依赖
+        run: uv sync --project knowledge --locked --python 3.12
+      - name: 初始化隔离测试库扩展
+        run: >-
+          docker exec ${{ job.services.postgres.id }}
+          psql -U postgres -d vigil_kb_integration -v ON_ERROR_STOP=1
+          -c 'CREATE EXTENSION vector; CREATE EXTENSION pg_trgm;'
+      - name: 检查格式、独立单测与真实 HTTP MCP 协议
+        run: make kb-lint kb-test
+      - name: 测试 PostgreSQL 检索、生命周期与固定交错并发
+        run: make kb-integration
