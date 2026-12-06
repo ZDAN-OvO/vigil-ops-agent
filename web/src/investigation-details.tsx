@@ -1,6 +1,6 @@
 import { Collapsible } from "@base-ui/react/collapsible";
 import { type ReactNode, useCallback, useLayoutEffect, useRef, useState } from "react";
-import type { ObservationEvent, PublicDelegation } from "./api";
+import type { KnowledgeType, ObservationEvent, PublicDelegation } from "./api";
 import type {
   EvidenceEvent, Hypothesis, InvestigationProcess, ObservationLookup, SkillEvent,
 } from "./conversation-projection";
@@ -17,9 +17,27 @@ const tools: Record<string, string> = {
   "knowledge.get_runbook": "读取 Runbook",
 };
 
+const knowledgeTools = {
+  "knowledge.search": "知识库检索",
+  "knowledge.get_chunk": "回查知识原文",
+};
+type KnowledgeTool = keyof typeof knowledgeTools;
+
+const knowledgeTypes: Record<string, string> = {
+  business_knowledge: "业务知识",
+  operation_constraint: "操作约束",
+  runbook: "运维手册",
+  incident_postmortem: "故障复盘",
+} satisfies Record<KnowledgeType, string>;
+
+function knowledgeTypeLabel(type: string) {
+  return Object.hasOwn(knowledgeTypes, type) ? knowledgeTypes[type] : type;
+}
+
 const toolStates = {
   running: ["正在查询", "gold"], ok: ["已完成", "ok"], empty: ["无数据", "dim"],
   error: ["查询失败", "danger"], rejected: ["未执行", "warn"], incomplete: ["查询未完成", "warn"],
+  no_match: ["无匹配知识", "dim"], denied: ["拒绝读取", "warn"],
 };
 
 const laneLabel = (lane?: string) => lane === "main" ? "主线" : lane === "side" ? "旁路" : "来源未记录";
@@ -28,12 +46,83 @@ function Detail({ label, children }: { label: string; children: ReactNode }) {
   return <><dt className="stamp">{label}</dt><dd>{children}</dd></>;
 }
 
+type KnowledgeChunk = Record<string, unknown> & { chunk_id: string };
+type KnowledgeResult =
+  | { status: "ok"; chunks: KnowledgeChunk[] }
+  | { status: "no_match" }
+  | { status: "denied"; code?: string };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isKnowledgeChunk(value: unknown): value is KnowledgeChunk {
+  return isRecord(value) && typeof value.chunk_id === "string" && value.chunk_id.length > 0;
+}
+
+function readKnowledgeResult(tool: KnowledgeTool, value: unknown): KnowledgeResult | undefined {
+  if (typeof value === "string") {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      // 历史结果可能是纯文本，超过公开长度的 JSON 也可能被截断。
+      return undefined;
+    }
+  }
+  if (!isRecord(value)) return undefined;
+
+  if (tool === "knowledge.search" && Array.isArray(value.hits)) {
+    if (value.status === "no_match" && value.hits.length === 0) return { status: "no_match" };
+    if (value.status === "ok" && value.hits.length > 0 && value.hits.every(isKnowledgeChunk)) {
+      return { status: "ok", chunks: value.hits };
+    }
+  }
+  if (tool === "knowledge.get_chunk") {
+    if (value.status === "ok" && isKnowledgeChunk(value.chunk)) return { status: "ok", chunks: [value.chunk] };
+    if (value.status === "denied" && value.chunk === null) {
+      return { status: "denied", code: typeof value.code === "string" ? value.code : undefined };
+    }
+  }
+  return undefined;
+}
+
+function KnowledgeChunks({ chunks, open }: { chunks: KnowledgeChunk[]; open: boolean }) {
+  return <div className="knowledge-result">
+    <p className="muted">知识库内容仅供参考。</p>
+    <ul className="knowledge-chunks" role="list">
+      {chunks.map((chunk, index) => <li key={`${chunk.chunk_id}:${index}`}>
+        <dl className="investigation-fields">
+          {typeof chunk.source === "string" && <Detail label="来源文档">{chunk.source}</Detail>}
+          {typeof chunk.section_or_page === "string" && <Detail label="章节或页码">{chunk.section_or_page}</Detail>}
+          {typeof chunk.knowledge_type === "string" &&
+            <Detail label="知识类型">{knowledgeTypeLabel(chunk.knowledge_type)}</Detail>}
+          {typeof chunk.document_id === "string" && <Detail label="文档标识">{chunk.document_id}</Detail>}
+          {typeof chunk.version_id === "string" && <Detail label="版本标识">{chunk.version_id}</Detail>}
+          <Detail label="块标识">{chunk.chunk_id}</Detail>
+          {typeof chunk.score === "number" && Number.isFinite(chunk.score) && <Detail label="得分">{chunk.score}</Detail>}
+        </dl>
+        {typeof chunk.content === "string" && chunk.content.length > 0
+          ? <pre tabIndex={open ? 0 : undefined}>{chunk.content}</pre>
+          : <p className="muted">原文未记录</p>}
+      </li>)}
+    </ul>
+  </div>;
+}
+
 function describeObservation(event: ObservationEvent, finished?: boolean) {
   const status = event.status === "running" && finished ? "incomplete" : event.status;
-  const [state, color] = status ? toolStates[status] ?? ["状态未记录", "dim"] : ["状态未记录", "dim"];
+  const knowledgeTool: KnowledgeTool | undefined = event.tool === "knowledge.search" || event.tool === "knowledge.get_chunk"
+    ? event.tool : undefined;
+  const knowledge = knowledgeTool && (status === "ok" || status === "empty" || status === undefined)
+    ? readKnowledgeResult(knowledgeTool, event.observation) : undefined;
+  const knowledgeState = knowledge?.status === "no_match" || knowledge?.status === "denied"
+    ? knowledge.status : undefined;
+  const displayStatus = knowledgeState ?? status;
+  const [state, color] = displayStatus ? toolStates[displayStatus] ?? ["状态未记录", "dim"] : ["状态未记录", "dim"];
   return {
-    status, state, color, tool: tools[event.tool ?? ""] ?? "只读查询",
-    summary: status !== "incomplete" && event.summary !== state ? event.summary : undefined,
+    status, displayStatus, state, color, knowledgeTool, knowledge,
+    tool: knowledgeTool ? knowledgeTools[knowledgeTool] : tools[event.tool ?? ""] ?? "只读查询",
+    summary: !knowledgeState && status !== "incomplete" && event.summary !== state ? event.summary : undefined,
   };
 }
 
@@ -51,8 +140,8 @@ interface JumpProps {
   dismissJump: () => void;
 }
 
-function Observation({ event, jump, dismissJump, finished, openProcess }: JumpProps & {
-  event: ObservationEvent; finished?: boolean; openProcess: () => void;
+function Observation({ event, jump, dismissJump, description, openProcess }: JumpProps & {
+  event: ObservationEvent; description: ReturnType<typeof describeObservation>; openProcess: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const node = useRef<HTMLElement>(null);
@@ -76,12 +165,14 @@ function Observation({ event, jump, dismissJump, finished, openProcess }: JumpPr
     jump?.origin.focus({ preventScroll: true });
   }
 
-  const { tool, status, state, color, summary } = describeObservation(event, finished);
+  const { tool, status, state, color, summary, knowledgeTool, knowledge } = description;
   const details = event.observation;
   const scope = event.query_scope;
   const range = event.time_range;
-  const scopeParts = [scope?.cluster, scope?.namespace, scope?.resource_name, scope?.service, scope?.runbook_id]
-    .filter(Boolean);
+  const scopeParts = [scope?.cluster, scope?.namespace,
+    knowledgeTool !== "knowledge.get_chunk" && scope?.resource_name,
+    !knowledgeTool && scope?.service, scope?.runbook_id].filter(Boolean);
+  const showRawKnowledge = knowledgeTool && !knowledge && details != null && (status === "ok" || status === "empty");
   return <Collapsible.Root render={<section ref={node} />} open={open} onOpenChange={(next) => {
     setOpen(next);
     if (!next && jump) dismissJump();
@@ -109,9 +200,19 @@ function Observation({ event, jump, dismissJump, finished, openProcess }: JumpPr
             {jump.returnLabel ?? (jump.evidence ? "返回依据" : "返回卡片引用")}
           </button>
         </div>}
-        <dl className="investigation-fields">
+        <dl className={knowledgeTool ? "investigation-fields knowledge-fields" : "investigation-fields"}>
           <Detail label="工具">{event.tool || "未记录"}</Detail>
-          <Detail label="查询对象">{scopeParts.length ? scopeParts.join(" / ") : "未记录"}</Detail>
+          {(!knowledgeTool || scopeParts.length > 0) &&
+            <Detail label="查询对象">{scopeParts.length ? scopeParts.join(" / ") : "未记录"}</Detail>}
+          {knowledgeTool === "knowledge.search" && <>
+            <Detail label="检索问题">{scope?.query || "此历史调用未记录检索问题"}</Detail>
+            {Array.isArray(scope?.knowledge_types) && scope.knowledge_types.length > 0 &&
+              <Detail label="知识类型">{scope.knowledge_types.map(knowledgeTypeLabel).join("、")}</Detail>}
+            {scope?.top_k != null && <Detail label="最多返回">{scope.top_k}</Detail>}
+          </>}
+          {knowledgeTool && scope?.service && <Detail label="服务">{scope.service}</Detail>}
+          {knowledgeTool === "knowledge.get_chunk" &&
+            <Detail label="回查块标识">{scope?.chunk_id || scope?.resource_name || "未记录"}</Detail>}
           {scope?.criteria_withheld && <Detail label="查询条件">未公开</Detail>}
           {(scope?.lookback_seconds != null || scope?.step_seconds != null) &&
             <Detail label="查询参数">{[
@@ -125,10 +226,13 @@ function Observation({ event, jump, dismissJump, finished, openProcess }: JumpPr
             ? <><time dateTime={range.start} title={range.start}>{time(range.start, true)}</time>{" — "}
               <time dateTime={range.end} title={range.end}>{time(range.end, true)}</time></> : "未记录"}</Detail>
           {event.truncated && <Detail label="结果">已截断</Detail>}
+          {knowledge?.status === "denied" && knowledge.code && <Detail label="拒读原因代码">{knowledge.code}</Detail>}
         </dl>
-        <pre tabIndex={open ? 0 : undefined}>{details == null
+        {knowledge?.status === "ok" && <KnowledgeChunks chunks={knowledge.chunks} open={open} />}
+        {showRawKnowledge && <p className="knowledge-result muted">知识库内容仅供参考。</p>}
+        {!knowledge && <pre tabIndex={open ? 0 : undefined}>{details == null
           ? (status === "running" ? "等待结果" : "观测详情未记录")
-          : typeof details === "string" ? details : JSON.stringify(details, null, 2)}</pre>
+          : typeof details === "string" ? details : JSON.stringify(details, null, 2)}</pre>}
       </div>
     </Collapsible.Panel>
   </Collapsible.Root>;
@@ -161,27 +265,33 @@ export function ProcessDetails({ process, jump, dismissJump }: JumpProps & {
   const openProcess = useCallback(() => {
     if (details.current) details.current.open = true;
   }, []);
-  const counts = { tool_call: 0, skill: 0 };
+  const counts = { tool_call: 0, skill: 0, "knowledge.search": 0, "knowledge.get_chunk": 0 };
   const notices: ReactNode[] = [];
   let running = 0;
-  for (const { key, event, finished } of process.items) {
-    counts[event.type] += 1;
+  const items = process.items.map(({ key, event, finished }) => {
     if (event.type === "skill") {
+      counts.skill += 1;
       if (event.status === "failed") {
         notices.push(<li key={key}><Stamp className="danger">Skill 读取失败</Stamp> {event.name}</li>);
       }
-      continue;
+      return <SkillDetails key={key} event={event} />;
     }
-    const { status, state, color, tool, summary } = describeObservation(event, finished);
+    const description = describeObservation(event, finished);
+    const { status, displayStatus, state, color, tool, summary, knowledgeTool } = description;
+    counts[knowledgeTool ?? "tool_call"] += 1;
     if (status === "running") running += 1;
-    if (status === "error" || status === "empty" || status === "rejected" || status === "incomplete") {
+    if (displayStatus && ["error", "empty", "rejected", "incomplete", "no_match", "denied"].includes(displayStatus)) {
       notices.push(<li key={key}><Stamp className={color}>{state}</Stamp> {tool}
         {summary && ` · ${summary}`}</li>);
     }
-  }
+    return <Observation key={key} event={event} description={description} openProcess={openProcess}
+      jump={jump?.key === key ? jump : undefined} dismissJump={dismissJump} />;
+  });
   const summary = [
     process.lane && laneLabel(process.lane),
     counts.tool_call > 0 && `${counts.tool_call} 次查询`,
+    counts["knowledge.search"] > 0 && `${counts["knowledge.search"]} 次${knowledgeTools["knowledge.search"]}`,
+    counts["knowledge.get_chunk"] > 0 && `${counts["knowledge.get_chunk"]} 次${knowledgeTools["knowledge.get_chunk"]}`,
     counts.skill > 0 && `${counts.skill} 项 Skill`,
     running > 0 && `${running} 次正在查询`,
   ].filter(Boolean).join(" · ");
@@ -191,12 +301,7 @@ export function ProcessDetails({ process, jump, dismissJump }: JumpProps & {
       if (jump && event.target === event.currentTarget && !event.currentTarget.open) dismissJump();
     }}>
       <summary>调查过程 <Stamp>{summary}</Stamp></summary>
-      <div className="process-items">
-        {process.items.map(({ key, event, finished }) => event.type === "tool_call"
-          ? <Observation key={key} event={event} finished={finished}
-            openProcess={openProcess} jump={jump?.key === key ? jump : undefined} dismissJump={dismissJump} />
-          : <SkillDetails key={key} event={event} />)}
-      </div>
+      <div className="process-items">{items}</div>
     </details>
     {notices.length > 0 && <ul className="process-notices">{notices}</ul>}
   </section>;

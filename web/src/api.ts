@@ -77,6 +77,8 @@ export type RemediationProgress = EventOf<"remediation_progress", {
   card_id: string; slots_collected: number; slots_required?: number; failed_slots?: number;
 }>;
 
+export type KnowledgeType = "business_knowledge" | "operation_constraint" | "runbook" | "incident_postmortem";
+
 export type ObservationEvent = EventOf<"tool_call", {
   id?: string | null;
   lane?: "main" | "side";
@@ -91,6 +93,7 @@ export type ObservationEvent = EventOf<"tool_call", {
   query_scope?: {
     cluster?: string; namespace?: string; resource_name?: string; service?: string;
     runbook_id?: string; lookback_seconds?: number; step_seconds?: number; criteria_withheld?: boolean;
+    query?: string; knowledge_types?: KnowledgeType[]; top_k?: number; chunk_id?: string;
   };
   truncated?: boolean;
 }>;

@@ -72,6 +72,109 @@ test("轮次终结仅移除本轮遗留的查询中状态，并保留失败提�
   expect(screen.getAllByText("正在查询", { selector: ".observation-head .stamp" })).toHaveLength(1);
 });
 
+test("调查过程区分知识检索和回查，并展示实际查询及每条参考的来源", () => {
+  const firstHit = {
+    document_id: "kb-005", source: "payment-playbook.md", section_or_page: "界定影响面 · 第 11–17 行",
+    version_id: "version-5", chunk_id: "chunk-1", knowledge_type: "business_knowledge",
+    score: 0.92, content: "先确认失败发生在哪一层。\n<img src=example.png>", evidence_eligible: false,
+  };
+  const events = [
+    query(1, { tool: "knowledge.search" }),
+    query(2, {
+      tool: "knowledge.search", status: "ok", summary: "找到 2 条知识库参考",
+      query_scope: { query: "支付失败时先查哪一层？", service: "paymentservice",
+        knowledge_types: ["business_knowledge", "operation_constraint"], top_k: 2 },
+      observation: JSON.stringify({ status: "ok", hits: [firstHit, {
+        ...firstHit, source: "payment-constraints.md", section_or_page: "第 37 页", chunk_id: "chunk-2",
+        content: "联系交易值班。",
+      }] }),
+    }),
+    query(3, {
+      id: "lookup", tool: "knowledge.get_chunk", status: "ok", summary: "已回查知识库参考",
+      query_scope: { chunk_id: "chunk-1" },
+      observation: JSON.stringify({ status: "ok", chunk: { ...firstHit, score: 0 } }),
+    }),
+    query(4, { id: "pods", status: "ok", observation: "两条 Pod 观测" }),
+  ];
+  const { container } = render(<Conversation {...options} events={events} />);
+  const fold = container.querySelector(".process-fold > summary")!;
+  expect(fold.textContent).toContain("1 次知识库检索");
+  expect(fold.textContent).toContain("1 次回查知识原文");
+  expect(fold.textContent).toContain("1 次查询");
+  fireEvent.click(fold);
+
+  const search = within(screen.getByText("知识库检索").closest("section")!);
+  fireEvent.click(search.getByRole("button", { name: "展开或收起观测" }));
+  expect(search.getByText("支付失败时先查哪一层？")).toBeTruthy();
+  expect(search.getByText("业务知识、操作约束")).toBeTruthy();
+  expect(search.getByText("paymentservice")).toBeTruthy();
+  expect(search.getByText("2", { selector: "dd" })).toBeTruthy();
+  expect(search.getByText(/仅供参考/)).toBeTruthy();
+  const [first, second] = search.getAllByRole("listitem");
+  for (const value of [firstHit.source, firstHit.document_id, firstHit.section_or_page,
+    firstHit.version_id, firstHit.chunk_id, String(firstHit.score)]) {
+    expect(within(first).getByText(value)).toBeTruthy();
+  }
+  expect(first.querySelector("pre")?.textContent).toBe(firstHit.content);
+  expect(first.querySelector("img")).toBeNull();
+  expect(within(second).getByText("payment-constraints.md")).toBeTruthy();
+  expect(within(second).getByText("第 37 页")).toBeTruthy();
+
+  const lookup = within(screen.getByText("回查知识原文").closest("section")!);
+  fireEvent.click(lookup.getByRole("button", { name: "展开或收起观测" }));
+  expect(lookup.getByText("回查块标识").nextElementSibling?.textContent).toBe("chunk-1");
+  expect(lookup.getByText("0", { selector: "dd" })).toBeTruthy();
+  expect(lookup.getByRole("listitem").querySelector("pre")?.textContent).toBe(firstHit.content);
+  expect(screen.getByText("两条 Pod 观测", { selector: "pre" })).toBeTruthy();
+});
+
+test("知识调用重放保留历史隐私、无命中与拒读，并回退到截断或非法的原始明细", () => {
+  const events = [
+    query(1, {
+      tool: "knowledge.search", id: "no-match", status: "empty", summary: "未查询到数据",
+      query_scope: { criteria_withheld: true }, observation: '{"status":"no_match","hits":[]}',
+    }),
+    query(2, {
+      tool: "knowledge.get_chunk", id: "denied", status: "empty", summary: "未查询到数据",
+      query_scope: { resource_name: "legacy-chunk" },
+      observation: '{"status":"denied","code":"chunk_not_retrieved","chunk":null}',
+    }),
+    query(3, {
+      tool: "knowledge.search", id: "truncated", status: "ok", truncated: true,
+      observation: '{"status":"ok","hits":[{"chunk_id":"partial…（已截断）',
+    }),
+    query(4, { tool: "knowledge.search", id: "legacy", status: "ok", observation: "旧格式结果" }),
+    query(5, { tool: "knowledge.search", id: "error", status: "error", summary: "查询失败",
+      observation: "工具返回错误，未取得观测。" }),
+    query(6, { tool: "knowledge.get_chunk", id: "running", status: "running" }),
+  ];
+  const { container } = render(<Conversation {...options} events={events} />);
+  fireEvent.click(container.querySelector(".process-fold > summary")!);
+  const [noMatch, denied, truncated, legacy, error, running] = Array.from(
+    container.querySelectorAll<HTMLElement>(".observation"), (card) => {
+      const view = within(card);
+      fireEvent.click(view.getByRole("button", { name: "展开或收起观测" }));
+      return view;
+    },
+  );
+  expect(noMatch.getByText("无匹配知识")).toBeTruthy();
+  expect(noMatch.getByText("此历史调用未记录检索问题")).toBeTruthy();
+  expect(noMatch.getByText("未公开")).toBeTruthy();
+  expect(noMatch.queryByText("服务", { selector: "dt" })).toBeNull();
+  expect(noMatch.queryByText("最多返回", { selector: "dt" })).toBeNull();
+  expect(denied.getByText("拒绝读取")).toBeTruthy();
+  expect(denied.getByText("chunk_not_retrieved")).toBeTruthy();
+  expect(denied.getByText("回查块标识").nextElementSibling?.textContent).toBe("legacy-chunk");
+  expect(denied.queryByRole("listitem")).toBeNull();
+  expect(truncated.getByText("已截断")).toBeTruthy();
+  expect(truncated.getByText(String(events[2].observation), { selector: "pre" })).toBeTruthy();
+  expect(legacy.getByText("旧格式结果", { selector: "pre" })).toBeTruthy();
+  expect(error.getByText("查询失败")).toBeTruthy();
+  expect(error.getByText("工具返回错误，未取得观测。", { selector: "pre" })).toBeTruthy();
+  expect(running.getByText("正在查询")).toBeTruthy();
+  expect(running.getByText("等待结果", { selector: "pre" })).toBeTruthy();
+});
+
 test("主线、旁路、委派和历史观测的来源在结果回放后仍可区分", () => {
   const events = [
     query(1, { id: "main", lane: "main", delegated: false }),
