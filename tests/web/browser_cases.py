@@ -768,6 +768,80 @@ class BrowserCases(unittest.TestCase):
         self.assertEqual([action for action, _ in self.fixture.posts], ["create", "messages"])
         self.assert_no_errors()
 
+    def test_knowledge_search_and_chunk_are_visible_after_reopening(self):
+        import json
+
+        fixture = self.fixture
+        fixture.events["alert-demo"] = []
+        query = "支付失败后应通知哪个值班角色"
+        chunk_id = "a6ba7f87-8ce9-4750-80fe-c65c1628acaf"
+        hit = {
+            "document_id": "kb-001",
+            "version_id": "bb332fce-2d82-49b0-87aa-41ff1e34340f",
+            "chunk_id": chunk_id,
+            "source": "kb-001-service-map.md",
+            "section_or_page": "负责人 · 第 42–46 行",
+            "knowledge_type": "business_knowledge",
+            "environment": "vigil-shop",
+            "effective_from": None,
+            "effective_to": None,
+            "review_status": "approved",
+            "score": 0.9329,
+            "retrieved_at": WHEN.isoformat(),
+            "evidence_eligible": False,
+            "content": "下单主链路（checkout/payment）｜交易值班｜#vigil-trade-oncall",
+        }
+        fields = {
+            "id": "knowledge-search",
+            "tool": "knowledge.search",
+            "lane": "main",
+            "query_scope": {
+                "query": query,
+                "knowledge_types": ["business_knowledge"],
+                "service": "paymentservice",
+                "top_k": 5,
+            },
+        }
+        fixture.push("tool_call", status="running", **fields)
+        fixture.push(
+            "tool_call",
+            status="ok",
+            summary="找到 1 条知识库参考",
+            observation=json.dumps({"status": "ok", "hits": [hit]}, ensure_ascii=False),
+            **fields,
+        )
+        fixture.push(
+            "tool_call",
+            id="knowledge-chunk",
+            tool="knowledge.get_chunk",
+            lane="main",
+            status="ok",
+            query_scope={"chunk_id": chunk_id},
+            observation=json.dumps({"status": "ok", "chunk": hit}, ensure_ascii=False),
+        )
+        fixture.push("result", status="completed")
+        self.page.goto(fixture.url + PATH)
+        process = self.page.locator(".investigation-process")
+        expect(process.locator("summary")).to_contain_text("知识")
+        process.locator("summary").click()
+        searches = process.locator(".observation")
+        expect(searches).to_have_count(2)
+        expect(searches.nth(0).get_by_text("知识库检索", exact=True)).to_be_visible()
+        expect(searches.nth(1).get_by_text("回查知识原文", exact=True)).to_be_visible()
+        searches.nth(0).get_by_role("button", name="展开或收起观测").click()
+        expect(searches.nth(0).get_by_text(query, exact=True)).to_be_visible()
+        expect(searches.nth(0).get_by_text("kb-001-service-map.md", exact=False)).to_be_visible()
+        expect(searches.nth(0).get_by_text(hit["content"], exact=True)).to_be_visible()
+        searches.nth(1).get_by_role("button", name="展开或收起观测").click()
+        expect(searches.nth(1).get_by_text(chunk_id, exact=True).first).to_be_visible()
+        expect(searches.nth(1).get_by_text(hit["content"], exact=True)).to_be_visible()
+        self.page.reload()
+        process.locator("summary").click()
+        expect(process.locator(".observation")).to_have_count(2)
+        expect(process.get_by_text("知识库检索", exact=True)).to_be_visible()
+        self.assertEqual(fixture.posts, [])
+        self.assert_no_errors()
+
     def test_process_groups_keep_messages_and_approval_in_order_on_replay(self):
         fixture = self.fixture
         fixture.push(

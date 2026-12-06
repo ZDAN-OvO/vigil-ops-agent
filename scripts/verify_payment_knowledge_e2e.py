@@ -198,6 +198,41 @@ async def verify_page(origin: str, result: dict, screenshot: Path) -> None:
                 await expect(report.get_by_text(target, exact=True)).to_be_visible()
             screenshot.parent.mkdir(parents=True, exist_ok=True)
             await page.screenshot(path=screenshot)
+            response = await page.request.get(
+                f"{origin}/api/sessions/{result['session_id']}/events?after_seq=0&limit=100"
+            )
+            require(response.ok, "无法回查网页会话的工具事件")
+            events = (await response.json())["events"]
+            await page.locator(".process-fold > summary").first.click()
+            for tool, label, field, suffix in (
+                ("knowledge.search", "知识库检索", "query", "search"),
+                ("knowledge.get_chunk", "回查知识原文", "chunk_id", "chunk"),
+            ):
+                recorded = next(
+                    (
+                        event
+                        for event in events
+                        if event["type"] == "tool_call"
+                        and event.get("tool") == tool
+                        and event.get("status") == "ok"
+                    ),
+                    None,
+                )
+                require(recorded is not None, f"网页事件缺少 {tool} 成功记录")
+                value = recorded.get("query_scope", {}).get(field)
+                require(bool(value), f"网页事件缺少 {tool} 的公开请求参数")
+                entry = (
+                    page.locator(".observation")
+                    .filter(has=page.get_by_text(label, exact=True))
+                    .first
+                )
+                await expect(entry.get_by_text(label, exact=True)).to_be_visible()
+                await entry.get_by_role("button", name="展开或收起观测").click()
+                await expect(entry.get_by_text(value, exact=True).first).to_be_visible()
+                await expect(entry.get_by_text("kb-", exact=False).first).to_be_visible()
+                await entry.screenshot(
+                    path=screenshot.with_name(f"{screenshot.stem}-{suffix}{screenshot.suffix}")
+                )
         finally:
             await browser.close()
 
