@@ -326,8 +326,7 @@ class PodRestartAdapter:
         return self.pods_of_owner(namespace, owner_uid)
 
     def pod_get(self, namespace: str, name: str, path: str) -> dict[str, Any]:
-        """经 API 服务器代理向 Pod 发真实 HTTP 请求；k3d 里 apiserver 到 ClusterIP 不通，
-        所以业务检查直接打到重建后的 Pod。"""
+        """经 API 服务器代理直接向重建后的 Pod 发真实 HTTP 请求，核验该实例。"""
         core = self._api()
         try:
             body = core.connect_get_namespaced_pod_proxy_with_path(

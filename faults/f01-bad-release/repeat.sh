@@ -9,7 +9,7 @@ NS="${NS:-vigil-shop}"
 MON="${MON:-vigil-monitoring}"
 BAD="${BAD:-vigil/productcatalogservice:canary-20261104}"
 HEALTHY="${HEALTHY:-gcr.io/google-samples/microservices-demo/productcatalogservice@sha256:1d51f9e5aa923ff9c338b1b155b39da737306c0ebc230e62ec6271f2b0cb7bef}"
-PF_PORT="${PF_PORT:-8080}"
+PF_PORT="${PF_PORT:-18080}"
 PF_LOG="${PF_LOG:-${TMPDIR:-/tmp}/vigil-f01-port-forward.log}"
 
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }

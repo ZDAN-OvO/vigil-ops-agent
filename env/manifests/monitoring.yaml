@@ -176,7 +176,7 @@ data:
       - job_name: vigil-releases
         scrape_interval: 1m
         static_configs:
-          - targets: ["host.k3d.internal:8092"]
+          - targets: ["__VIGIL_LAB_GATEWAY__:__VIGIL_LAB_EXPORTER_PORT__"]
   rules.yml: |
     groups:
       - name: vigil-business
@@ -263,7 +263,7 @@ data:
       - name: default
       - name: vigil-webhook
         webhook_configs:
-          - url: http://172.20.0.1:8091/webhook/alertmanager
+          - url: http://__VIGIL_LAB_GATEWAY__:__VIGIL_LAB_WEBHOOK_PORT__/webhook/alertmanager
             send_resolved: true
             http_config:
               authorization:

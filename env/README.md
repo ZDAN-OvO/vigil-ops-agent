@@ -1,24 +1,20 @@
 # 本地实验环境
 
-单节点 k3d 实验环境的版本、清单、搭建与删除步骤。它是本机实验环境，不是生产环境，也不代表其他机器的容量。
+单节点 k3s 实验环境的编排、清单和验收步骤。环境仅用于本地实验。
 
-## 1. 实测版本
+## 1. 环境约定
 
-| 项目 | 实测值 |
+| 项目 | 配置 |
 |---|---|
-| 宿主 | Linux Mint 22.3 (Zena)，12 核，约 15.4 GiB 内存 |
-| Docker | 29.9.3 |
-| k3d | v5.9.0 |
-| kubectl | v1.37.2 |
-| Kubernetes | k3s v1.35.5-k3s1，containerd 2.2.3-k3s1 |
-| 集群 | `vigil-lab`，1 个 server、0 个 agent，无 k3d LoadBalancer |
-| API | `127.0.0.1:6443`，只绑定回环地址 |
-| kubeconfig | `~/.kube/vigil-lab.yaml`，未写入默认 `~/.kube/config` |
-| 存储 | k3s local-path，Prometheus PVC 2Gi、ReadWriteOnce |
+| Compose 项目 | `windocker_middleware` |
+| 集群 | 单节点 `k3s-1_35`，镜像 `rancher/k3s:v1.35.5-k3s1` |
+| API | `https://127.0.0.1:6443` |
+| kubeconfig | `~/.kube/vigil-lab.yaml`，上下文 `vigil-lab` |
+| 存储 | k3s local-path，Prometheus PVC 2 GiB、ReadWriteOnce |
 | 命名空间 | `vigil-shop` 承载业务，`vigil-monitoring` 承载观测 |
-| Python | 3.12.14（pyenv） |
 
-k3d 与 kubectl 安装在 `~/.local/bin`，安装包均校验 SHA-256。
+部署和切回步骤见 [共享中间件迁移手册](../docs/middleware-migration.md)。
+本页保留旧实验环境的基线作参照。k3s 的 Windows Docker Desktop 运行结果需另行采集。
 
 ## 2. 固化清单
 
@@ -60,42 +56,33 @@ k3d 与 kubectl 安装在 `~/.local/bin`，安装包均校验 SHA-256。
 
 ## 3. 从干净资源启动
 
-以下命令是本次实际执行路径的复现。创建集群、部署工作负载和注入故障属于写操作，只应在获准的实验环境执行。
+先按迁移手册启动 k3s，导出 kubeconfig，确认节点为 Ready，并配置宿主 webhook 监听地址和令牌。
+根据宿主类型选择渲染模式。Linux Docker 网关用 `monitoring_route=()`，Docker Desktop 回环通道用
+`monitoring_route=(--docker-desktop)`。下文在同一 Bash 中使用这个数组。
 
 ```bash
-k3d cluster create vigil-lab \
-  --servers 1 --agents 0 \
-  --api-port 127.0.0.1:6443 \
-  --k3s-arg '--disable=traefik@server:0' \
-  --k3s-arg '--disable=servicelb@server:0' \
-  --no-lb \
-  --kubeconfig-update-default=false \
-  --kubeconfig-switch-context=false \
-  --timeout 10m --wait
-```
-
-```bash
-mkdir -p "$HOME/.kube"
-k3d kubeconfig get vigil-lab > "$HOME/.kube/vigil-lab.yaml"
-chmod 600 "$HOME/.kube/vigil-lab.yaml"
+set -o pipefail
 export KUBECONFIG="$HOME/.kube/vigil-lab.yaml"
-```
-
-```bash
+export VIGIL_KUBECONFIG="$KUBECONFIG"
+export VIGIL_KUBE_CONTEXT=vigil-lab
+test "$(kubectl config current-context)" = "$VIGIL_KUBE_CONTEXT"
 kubectl create namespace vigil-shop --dry-run=client -o yaml | kubectl apply -f -
 kubectl apply -n vigil-shop -f env/manifests/online-boutique-pinned.yaml
 kubectl wait --for=condition=Available deployment --all -n vigil-shop --timeout=900s
+
+python scripts/middleware/render_monitoring.py "${monitoring_route[@]}" | kubectl apply -f -
+kubectl apply -f env/manifests/kube-state-metrics.yaml
 ```
 
+按第 8 节创建 webhook Secret 后，等待监控 Deployment 就绪。
+
 ```bash
-kubectl apply -f env/manifests/monitoring.yaml
-kubectl apply -f env/manifests/kube-state-metrics.yaml
 kubectl wait --for=condition=Available deployment --all -n vigil-monitoring --timeout=600s
 ```
 
 首次部署需要拉取 17 个工作负载镜像。拉取耗时未单独记录，启动总耗时因此不作承诺。宿主机有余量时，等待窗口内可以完成。
 
-## 4. 基线核查
+## 4. 旧环境的基线记录
 
 | 检查 | 实测结果 |
 |---|---|
@@ -112,13 +99,15 @@ kubectl wait --for=condition=Available deployment --all -n vigil-monitoring --ti
 前端访问：
 
 ```bash
-kubectl port-forward -n vigil-shop svc/frontend 8080:80 --address 127.0.0.1
+kubectl port-forward -n vigil-shop svc/frontend 18080:80 --address 127.0.0.1
 ```
 
-Prometheus 与 AlertManager 同样只通过 port-forward 访问：
+Prometheus 与 AlertManager 也各自使用本机端口转发。
 
 ```bash
 kubectl port-forward -n vigil-monitoring svc/prometheus 9090:9090 --address 127.0.0.1
+# 在独立终端执行。
+kubectl port-forward -n vigil-monitoring svc/alertmanager 9093:9093 --address 127.0.0.1
 ```
 
 ## 5. 已定位的配置问题
@@ -131,76 +120,51 @@ kubectl port-forward -n vigil-monitoring svc/prometheus 9090:9090 --address 127.
 ## 6. 边界
 
 - 观测清单包括 Prometheus、blackbox-exporter、kube-state-metrics、AlertManager 和 Grafana。
-- 实验镜像在本地构建，通过 `k3d image import` 导入，没有推送镜像仓库。
+- 实验镜像在本地构建，以 `docker save <镜像:标签> | docker exec -i k3s-1_35 ctr images import -` 导入节点自身的 containerd。
 - 集群创建、清单部署和故障注入都是写操作。本文只记录执行路径，不构成再次执行的授权。
 
 ## 7. 实验 PostgreSQL
 
-独立实例，承载业务表与 LangGraph checkpoint。它不在 k3d 集群内，也不复用宿主已有的其他项目数据库。
-
-| 项目 | 实测值 |
-|---|---|
-| 容器 | `vigil-postgres` |
-| 镜像 | `pgvector/pgvector:pg16`（本机已有，未额外拉取） |
-| 版本 | PostgreSQL 16.15 |
-| 端口 | `127.0.0.1:55432`，只绑定回环；宿主 5432 已被其他项目占用 |
-| 卷 | `vigil-pgdata` |
-| 用户／库 | `vigil` / `vigil` |
-| 连接串 | `.env` 中的 `VIGIL_DATABASE_URL`，不写入仓库 |
-
-业务表迁移在 `src/aiops/migrations/`，可重复执行；LangGraph checkpoint 表由官方 saver 管理，不在这组迁移中。迁移与连接检查原本靠旧 CLI 完成，入口随命令行一起重做，见设计文档。
-
-这是单机实验实例，没有备份、副本或连接池容量规划，不构成生产建议。
+Vigil 使用共享 PostgreSQL 的 `vigil` 逻辑库，宿主端点为 `127.0.0.1:5432`。
+业务表和 LangGraph checkpoint 使用 `public` schema，知识库使用独立的 `kb` schema。
+连接串写入本地 `VIGIL_DATABASE_URL`。数据库扩展和旧实验实例的处置须按迁移手册验收。
+待确认旧数据采用哪条迁移路径后，再对目标库执行 `uv run --frozen vigil admin migrate`。
 
 ## 8. 告警入口
 
-AlertManager 通过 webhook 投递告警触发和恢复通知。Vigil 按推送中的 `groupKey` 归并，整组恢复后关闭会话。
+AlertManager 通过 webhook 投递告警触发和恢复通知。Vigil 按推送中的 `groupKey` 归并，整组恢复后关闭告警组。
 
-| 项目 | 实测值 |
+| 项目 | 配置 |
 |---|---|
-| 接收地址 | `http://172.20.0.1:8091/webhook/alertmanager` |
-| 172.20.0.1 | k3d 网络网关，即宿主在 `k3d-vigil-lab` 网络上的地址；换机器要重新确认 |
+| 接收地址 | `http://<渲染目标>:8091/webhook/alertmanager`，与发布指标目标使用同一入口 |
 | 鉴权 | `Authorization: Bearer <token>`，token 存于 Secret `vigil-webhook-token` 的 `token` 键 |
-| 路由 | `alertname="FrontendProbeFailed"` 走 `vigil-webhook`，其余仍为 `default` |
-| 会话 | 同一组最多一个未关闭的会话。重复触发只追加消息，关闭后再次触发会新建会话 |
-
-宿主地址可用下面的命令确认，不要把 172.20.0.1 当成固定值：
-
-```bash
-docker inspect k3d-vigil-lab-server-0 --format '{{range $n, $net := .NetworkSettings.Networks}}{{$n}} gw={{$net.Gateway}}{{"\n"}}{{end}}'
-```
-
-启动接收端前，用本地保存的令牌文件创建 Secret：
+| 路由 | 首页、CPU 限流、副本容量和服务配置告警使用 `vigil-webhook`，其余使用 `default` |
+| 会话 | 同一组最多一个未关闭的会话，重复触发只追加消息 |
 
 ```bash
 kubectl --kubeconfig "$VIGIL_KUBECONFIG" --context "$VIGIL_KUBE_CONTEXT" \
   create secret generic vigil-webhook-token -n vigil-monitoring \
-  --from-file=token="$VIGIL_WEBHOOK_TOKEN_FILE"
+  --from-file=token="${VIGIL_WEBHOOK_TOKEN_FILE:?}"
 ```
 
-停止旧接收进程后，配置 `VIGIL_WEBHOOK_HOST` 为确认的实验网关，
-`VIGIL_WEBHOOK_PORT` 为接收端口，`VIGIL_WEBHOOK_TOKEN` 与 Secret 的内容一致。
-运行 `vigil serve`，在同一次变更中更新 AlertManager 的接收地址、Bearer 文件和
-`send_resolved: true`，重载配置后核对 firing 与 resolved 投递。
+在启动 Vigil 的环境中设置 `VIGIL_WEBHOOK_HOST` 为迁移手册中已确认可绑定的地址，端口为 `8091`，
+令牌与 Secret 相同。重启常驻 Vigil，重新加载 AlertManager 的配置。
+验收需核对 Vigil 实际收到同一告警组的 firing 和 resolved。
 
-## 9. 删除集群
+## 9. 停用集群
 
-删除整个实验环境是破坏性操作，需要用户明确授权：
-
-```bash
-k3d cluster delete vigil-lab
-```
-
-该命令会删除集群容器、网络和 `k3d-vigil-lab-images` 镜像卷。`~/.kube/vigil-lab.yaml` 不会被自动删除，需要单独清理。
+在共享 Compose 目录使用 `docker compose stop k3s`。需要删除集群容器、数据卷或审计卷时单独确认授权。
 
 ## 10. 值班数据与 Grafana
 
 在本次隔离实验的 kubeconfig 和上下文下部署。以下变量取本次环境的实际值。
 
 ```bash
+set -o pipefail
+python scripts/middleware/render_monitoring.py "${monitoring_route[@]}" |
+  kubectl --kubeconfig "$VIGIL_KUBECONFIG" --context "$VIGIL_KUBE_CONTEXT" apply -f -
 kubectl --kubeconfig "$VIGIL_KUBECONFIG" --context "$VIGIL_KUBE_CONTEXT" \
-  apply -f env/manifests/monitoring.yaml -f env/manifests/kube-state-metrics.yaml \
-  -f env/manifests/grafana.yaml
+  apply -f env/manifests/kube-state-metrics.yaml -f env/manifests/grafana.yaml
 kubectl --kubeconfig "$VIGIL_KUBECONFIG" --context "$VIGIL_KUBE_CONTEXT" \
   -n vigil-monitoring rollout status deployment/vigil-grafana
 kubectl --kubeconfig "$VIGIL_KUBECONFIG" --context "$VIGIL_KUBE_CONTEXT" \
@@ -213,20 +177,15 @@ kubectl --kubeconfig "$VIGIL_KUBECONFIG" --context "$VIGIL_KUBE_CONTEXT" \
 
 `vigil-entry-probe` 抓取首页、商品详情与购物车，使用 `application` 和 `address` 标签。单独保留 `frontend-probe` 的首页告警和回滚核实。集群权限仅授予实验 Prometheus 的 ServiceAccount。它发现节点后以 TLS 和短期 ServiceAccount 令牌直接读取 kubelet 的 `/metrics/cadvisor`，只留工作负载容器 CPU 和内存样本。值班面板的当前用量来自 Kubernetes `metrics.k8s.io`。
 
-在宿主机另起发布指标进程。该进程使用本次实验的 `VIGIL_KUBECONFIG`、`VIGIL_KUBE_CONTEXT`、`VIGIL_CLUSTER`、`VIGIL_NAMESPACE` 与 `VIGIL_DATABASE_URL`。先确认网关地址对应本次 k3d 网络，再绑定该地址。
+在宿主机另起发布指标进程。该进程使用本次实验的 `VIGIL_KUBECONFIG`、`VIGIL_KUBE_CONTEXT`、
+`VIGIL_CLUSTER`、`VIGIL_NAMESPACE` 与 `VIGIL_DATABASE_URL`。
 
 ```bash
-uv run --frozen python -m aiops.monitoring.exporter --host "$VIGIL_LAB_GATEWAY" --port 8092
+uv run --frozen python -m aiops.monitoring.exporter --host "${VIGIL_WEBHOOK_HOST:?}" --port 8092
 ```
 
-Prometheus 默认从 `host.k3d.internal:8092/metrics` 抓取发布指标。若集群内这个名称无法访问宿主进程，用本次 k3d 网络的网关地址渲染抓取目标。已运行的 Prometheus 要重新加载配置后才会使用新地址。
-
-```bash
-docker network inspect "k3d-$VIGIL_CLUSTER" --format '{{(index .IPAM.Config 0).Gateway}}'
-# 将上一步确认的网关地址赋给 VIGIL_LAB_GATEWAY。
-sed "s|host.k3d.internal:8092|${VIGIL_LAB_GATEWAY:?}:8092|" env/manifests/monitoring.yaml |
-  kubectl --kubeconfig "$VIGIL_KUBECONFIG" --context "$VIGIL_KUBE_CONTEXT" apply -f -
-```
+渲染器用同一个入口 IP 生成发布指标与 webhook 两个目标。Docker 网络重建后重新解析和渲染，
+确认宿主监听仍有效，再重载 Prometheus 和 AlertManager。基础和专项的抓取验收见迁移手册。
 
 监控命名空间和业务命名空间均以实验清单为准，服务大盘查询 `vigil-shop`。
 
@@ -248,37 +207,36 @@ sed "s|host.k3d.internal:8092|${VIGIL_LAB_GATEWAY:?}:8092|" env/manifests/monito
 
 ### 建立带审计的隔离集群
 
-在运行 Docker 的 Linux 宿主上，从仓库根目录创建独立集群。为本次实验选未占用的 API、Prometheus、Alertmanager 和 Vigil 端口。
+在运行 Docker 的 Linux 宿主上，从仓库根目录建立独立 Compose 项目。固定使用 6444，
+并确认 API、Prometheus、AlertManager 和 Vigil 的下列实验端口空闲。
 
 ```bash
-lab=vigil-remediation-lab
+set -euo pipefail
 mkdir -p .evidence
 run_dir=$(mktemp -d "$PWD/.evidence/remediation.XXXXXXXX")
-mkdir "$run_dir/audit"
 chmod 700 "$run_dir"
-k3d cluster create "$lab" --servers 1 --agents 0 --no-lb \
-  --image rancher/k3s:v1.35.5-k3s1 \
-  --api-port 127.0.0.1:6444 \
-  --kubeconfig-update-default=false --kubeconfig-switch-context=false \
-  --volume "$PWD/env/manifests/audit-policy.yaml:/etc/k3s/vigil-audit.yaml:ro@server:0" \
-  --volume "$run_dir/audit:/var/log/vigil-audit@server:0" \
-  --k3s-arg '--disable=traefik@server:0' \
-  --k3s-arg '--disable=servicelb@server:0' \
-  --k3s-arg '--kube-apiserver-arg=audit-policy-file=/etc/k3s/vigil-audit.yaml@server:0' \
-  --k3s-arg '--kube-apiserver-arg=audit-log-path=/var/log/vigil-audit/audit.jsonl@server:0' \
-  --k3s-arg '--kube-apiserver-arg=audit-log-maxsize=100@server:0' \
-  --k3s-arg '--kube-apiserver-arg=audit-log-maxbackup=5@server:0' \
-  --timeout 10m --wait
+cp env/compose/k3s.compose.yml env/manifests/audit-policy.yaml "$run_dir/"
+cat >"$run_dir/compose.override.yml" <<'YAML'
+services:
+  k3s:
+    container_name: k3s-remediation-1_35
+    ports: !override
+      - "127.0.0.1:6444:6443"
+YAML
+docker compose -p vigil-remediation -f "$run_dir/k3s.compose.yml"   -f "$run_dir/compose.override.yml" up -d --wait k3s
 export VIGIL_LAB_KUBECONFIG="$run_dir/operator.kubeconfig"
-export VIGIL_LAB_CONTEXT="k3d-$lab"
-k3d kubeconfig get "$lab" >"$VIGIL_LAB_KUBECONFIG"
-chmod 600 "$VIGIL_LAB_KUBECONFIG"
+export VIGIL_LAB_CONTEXT=vigil-remediation
+umask 077
+docker exec k3s-remediation-1_35 cat /etc/rancher/k3s/k3s.yaml >"$VIGIL_LAB_KUBECONFIG"
+kubectl --kubeconfig "$VIGIL_LAB_KUBECONFIG" config set-cluster default --server=https://127.0.0.1:6444
+kubectl --kubeconfig "$VIGIL_LAB_KUBECONFIG" config rename-context default "$VIGIL_LAB_CONTEXT"
+export VIGIL_KUBECONFIG="$VIGIL_LAB_KUBECONFIG" VIGIL_KUBE_CONTEXT="$VIGIL_LAB_CONTEXT"
 k() { kubectl --kubeconfig "$VIGIL_LAB_KUBECONFIG" --context "$VIGIL_LAB_CONTEXT" "$@"; }
 k get nodes
 k auth whoami
 ```
 
-在隔离集群安装 Online Boutique、监控和专用身份。设定 `VIGIL_WEBHOOK_TOKEN_FILE` 为本地令牌文件，`VIGIL_LAB_WEBHOOK_PORT` 为 Vigil 告警端口。Vigil 监听本次 k3d 网关可访问的地址。
+在隔离集群安装 Online Boutique、监控和专用身份。设定 `VIGIL_WEBHOOK_TOKEN_FILE` 为本地令牌文件，`VIGIL_LAB_WEBHOOK_PORT` 为 Vigil 告警端口。以下示例使用监听端口 18091。Vigil 监听独立 Compose 网络的网关地址。
 
 ```bash
 k create namespace vigil-shop --dry-run=client -o yaml | k apply -f -
@@ -290,16 +248,18 @@ k rollout status -n vigil-shop deployment/frontend --timeout=600s
 bash faults/f04-replica-capacity/repeat.sh install
 bash faults/f05-service-config/repeat.sh install
 k apply -f env/manifests/kube-state-metrics.yaml
-gateway=$(docker network inspect "k3d-$lab" --format '{{(index .IPAM.Config 0).Gateway}}')
-export VIGIL_LAB_WEBHOOK_URL="http://$gateway:${VIGIL_LAB_WEBHOOK_PORT:?}/webhook/alertmanager"
-sed "s|http://172.20.0.1:8091/webhook/alertmanager|$VIGIL_LAB_WEBHOOK_URL|" \
-  env/manifests/monitoring.yaml | k apply -f -
-k -n vigil-monitoring port-forward svc/prometheus 9090:9090 --address 127.0.0.1
+gateway=$(python scripts/middleware/render_monitoring.py --network vigil-remediation_default --print-target)
+export VIGIL_LAB_WEBHOOK_PORT=18091
+export VIGIL_LAB_WEBHOOK_URL="http://$gateway:$VIGIL_LAB_WEBHOOK_PORT/webhook/alertmanager"
+python scripts/middleware/render_monitoring.py --gateway "$gateway"   --webhook-port "$VIGIL_LAB_WEBHOOK_PORT" --exporter-port 18092 | k apply -f -
+k -n vigil-monitoring port-forward svc/prometheus 19090:9090 --address 127.0.0.1
 # 在独立终端执行。
-k -n vigil-monitoring port-forward svc/alertmanager 9093:9093 --address 127.0.0.1
+k -n vigil-monitoring port-forward svc/alertmanager 19093:9093 --address 127.0.0.1
 ```
 
-实际转发端口有变动时，导出 `VIGIL_LAB_PROMETHEUS_URL` 和 `VIGIL_LAB_ALERTMANAGER_URL`。Vigil 写入使用专用身份 `system:serviceaccount:vigil-monitoring:vigil-remediation`，注入、复位和采集使用操作者身份。先执行预期被拒的专用身份 dry-run，核对审计有 `RequestReceived` 与终态。随后核对各业务探针基线和 cAdvisor 指标。在每次场景开始前记录 Vigil 版本、启用的策略版本和 UTC 开始时间。
+设定 `VIGIL_LAB_PROMETHEUS_URL=http://127.0.0.1:19090` 和
+`VIGIL_LAB_ALERTMANAGER_URL=http://127.0.0.1:19093`。
+Vigil 写入使用专用身份 `system:serviceaccount:vigil-monitoring:vigil-remediation`，注入、复位和采集使用操作者身份。先执行预期被拒的专用身份 dry-run，核对审计有 `RequestReceived` 与终态。随后核对各业务探针基线和 cAdvisor 指标。在每次场景开始前记录 Vigil 版本、启用的策略版本和 UTC 开始时间。
 
 ### 启用受控写入
 
@@ -342,8 +302,8 @@ action_k auth whoami
 export VIGIL_CLUSTER=vigil-lab
 export VIGIL_REMEDIATION_CONFIG_DIR="$PWD/config/remediation"
 export VIGIL_REMEDIATION_AUTO_ENABLED=true
-export VIGIL_PROMETHEUS_URL="${VIGIL_LAB_PROMETHEUS_URL:-http://127.0.0.1:9090}"
-export VIGIL_ALERTMANAGER_URL="${VIGIL_LAB_ALERTMANAGER_URL:-http://127.0.0.1:9093}"
+export VIGIL_PROMETHEUS_URL="${VIGIL_LAB_PROMETHEUS_URL:-http://127.0.0.1:19090}"
+export VIGIL_ALERTMANAGER_URL="${VIGIL_LAB_ALERTMANAGER_URL:-http://127.0.0.1:19093}"
 uv run --frozen vigil admin migrate
 uv run --frozen vigil serve
 ```
@@ -401,7 +361,7 @@ stamp() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 stamp >"$case_dir/until.txt"
 operator=$(k auth whoami -o jsonpath='{.status.userInfo.username}')
 set -o pipefail
-docker exec "k3d-$lab-server-0" sh -c 'cat /var/log/vigil-audit/*.jsonl' |
+docker exec k3s-remediation-1_35 sh -c 'cat /var/log/vigil-audit/*.jsonl' |
   python3 scripts/collect_remediation_audit.py \
     --since "$(cat "$case_dir/since.txt")" --until "$(cat "$case_dir/until.txt")" \
     --actor "$operator" - >"$case_dir/audit-summary.json"

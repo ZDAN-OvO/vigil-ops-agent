@@ -1,0 +1,37 @@
+services:
+  k3s:
+    image: rancher/k3s:v1.35.5-k3s1
+    container_name: k3s-1_35
+    hostname: k3s-1-35
+    privileged: true
+    restart: unless-stopped
+    command:
+      - server
+      - --disable=traefik
+      - --disable=servicelb
+      - --tls-san=127.0.0.1
+      - --kube-apiserver-arg=audit-policy-file=/etc/rancher/k3s/vigil-audit.yaml
+      - --kube-apiserver-arg=audit-log-path=/var/log/vigil-audit/audit.jsonl
+      - --kube-apiserver-arg=audit-log-maxsize=100
+      - --kube-apiserver-arg=audit-log-maxbackup=5
+    ports:
+      - "127.0.0.1:6443:6443"
+    volumes:
+      - k3s-data:/var/lib/rancher/k3s
+      - k3s-audit:/var/log/vigil-audit
+      - type: bind
+        source: ./audit-policy.yaml
+        target: /etc/rancher/k3s/vigil-audit.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "kubectl", "get", "--raw=/readyz"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+volumes:
+  k3s-data:
+  k3s-audit:

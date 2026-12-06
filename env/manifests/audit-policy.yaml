@@ -6,4 +6,10 @@ rules:
       - system:serviceaccount:vigil-monitoring:vigil-remediation
   - level: Metadata
     verbs: [create, update, patch, delete, deletecollection, connect]
+  - level: Metadata
+    verbs: [get, list]
+    namespaces: [vigil-shop]
+    resources:
+      - group: ""
+        resources: [pods]
   - level: None

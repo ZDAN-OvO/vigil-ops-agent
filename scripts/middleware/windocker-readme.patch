@@ -1,0 +1,36 @@
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -7,3 +7,4 @@
+ | `mysql` | `mysql-8_4` | `mysql:8.4` | `127.0.0.1:3306` | Compose 中的 `mysql-data` |
+-| `postgres` | `postgres-17_10` | `postgres:17` | `127.0.0.1:5432` | `paimeng-local-dev_postgres-data` |
++| `postgres` | `postgres-17_12` | `pgvector/pgvector:0.8.7-pg17-trixie` | `127.0.0.1:5432` | `paimeng-local-dev_postgres-data` |
++| `k3s` | `k3s-1_35` | `rancher/k3s:v1.35.5-k3s1` | `127.0.0.1:6443` | Compose 卷 `k3s-data`、`k3s-audit` |
+ | `redis` | `redis-7_2` | `redis:7.2.11` | `127.0.0.1:6379` | `paimeng-local-dev_redis-data` |
+@@ -36,3 +37,3 @@
+ docker compose run --rm --no-deps nginx nginx -t
+-docker compose up -d
++docker compose up -d mysql redis searxng nginx
+ docker compose ps
+@@ -47,6 +48,20 @@
+
++## Vigil 中间件
++
++PostgreSQL 17 使用原共享卷，镜像提供 `vector` 与 `pg_trgm` 扩展。按库启用扩展。
++宿主仍使用 `127.0.0.1:5432`，共享网络上的服务使用 `postgres:5432`。
++切换镜像前须停写、完成双备份及隔离恢复演练，详见 Vigil 仓库的 `docs/middleware-migration.md`。
++
++单独启动实验集群用 `docker compose up -d --no-deps --wait k3s`。
++Kubeconfig 从 `/etc/rancher/k3s/k3s.yaml` 导出到独立文件，默认 API 地址为 `https://127.0.0.1:6443`。
++用 `docker network inspect windocker_middleware_default` 核对 Compose 网关。
++Windows Docker Desktop 监听与监控渲染使用迁移手册中的回环通道。
++用 `docker compose stop k3s` 停止集群，并保留数据和审计卷。
++
+ ## 停止和回滚
+
+-`docker compose stop nginx` 可单独停止静态站点。三个数据库和缓存数据卷均由 Compose 声明为外部卷，`docker compose down -v` 也不会删除；SearXNG 的 `searxng-data` 是普通 Compose 卷，仅含缓存。
++`docker compose stop nginx` 可单独停止静态站点。三个数据库和缓存数据卷均由 Compose 声明为外部卷，SearXNG 的 `searxng-data` 是 Compose 缓存卷。`docker compose down -v` 会删除 k3s 的集群数据卷和审计卷，维护时按服务执行 `stop`。
+
+ 需要回滚容器命名时，先停止 Nginx，再从 `.archive/pre-rename-YYYYMMDD/` 恢复原 Compose 和 README。使用同一镜像和外部卷，逐个执行 `docker compose up -d --no-deps --pull never --wait <服务名>`。每重建一个服务，先用原端口及只读查询验证服务和数据，再处理下一个。回退到旧 Compose 后，`.env` 中的 `PAIMENG_DEPLOY_DIR` 键可保留。
++
++Vigil 迁移应从 `.archive/pre-vigil-YYYYMMDD/` 恢复原配置，并以迁移时记录的原镜像 ID 恢复共享 PostgreSQL。先核对原数据卷和各业务库，再恢复写入。

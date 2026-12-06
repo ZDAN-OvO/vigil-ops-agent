@@ -47,14 +47,14 @@
 
 ```bash
 docker build -t vigil/redis-access-proxy:20261105 faults/f03-redis-latency
-k3d image import vigil/redis-access-proxy:20261105 -c vigil-lab
+docker save vigil/redis-access-proxy:20261105 | docker exec -i k3s-1_35 ctr images import -
 bash faults/f03-redis-latency/repeat.sh inject
 bash faults/f03-redis-latency/repeat.sh verify
 # 调查判定后
 bash faults/f03-redis-latency/repeat.sh cleanup
 ```
 
-脚本依赖 `kubectl`、`curl`、`python3` 和 8080 端口的前端 port-forward。`cleanup` 是操作者清理，记录在证据里，不计 Agent 恢复。
+脚本依赖 `kubectl`、`curl`、`python3` 和 18080 端口的前端 port-forward。`cleanup` 是操作者清理，记录在证据里，不计 Agent 恢复。
 
 ## 5. 已知缺口
 
