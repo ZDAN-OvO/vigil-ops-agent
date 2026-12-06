@@ -184,6 +184,41 @@ async def verify_ledger(store: Store, runtime: Path, result: dict, received: lis
     require(row["total"] == 0, "本轮产生了动作提案")
 
 
+async def verify_knowledge_calls(page, events: list[dict], screenshot: Path) -> None:
+    for tool, label, field, suffix in (
+        ("knowledge.search", "知识库检索", "query", "search"),
+        ("knowledge.get_chunk", "回查知识原文", "chunk_id", "chunk"),
+    ):
+        recorded = next(
+            (
+                event
+                for event in events
+                if event["type"] == "tool_call"
+                and event.get("tool") == tool
+                and event.get("status") == "ok"
+            ),
+            None,
+        )
+        require(recorded is not None, f"网页事件缺少 {tool} 成功记录")
+        value = recorded.get("query_scope", {}).get(field)
+        require(bool(value), f"网页事件缺少 {tool} 的公开请求参数")
+        observation_id = recorded.get("observation_id")
+        require(bool(observation_id), f"网页事件缺少 {tool} 的观测标识")
+        entry = page.locator(f".observation[data-observation-id={json.dumps(observation_id)}]")
+        await expect(entry).to_have_count(1)
+        process = page.locator(".process-fold").filter(has=entry)
+        if await process.get_attribute("open") is None:
+            await process.locator(":scope > summary").click()
+        await expect(entry).to_have_attribute("data-status", "ok")
+        await expect(entry.get_by_text(label, exact=True)).to_be_visible()
+        await entry.get_by_role("button", name="展开或收起观测").click()
+        await expect(entry.get_by_text(value, exact=True).first).to_be_visible()
+        await expect(entry.get_by_text("kb-", exact=False).first).to_be_visible()
+        await entry.screenshot(
+            path=screenshot.with_name(f"{screenshot.stem}-{suffix}{screenshot.suffix}")
+        )
+
+
 async def verify_page(origin: str, result: dict, screenshot: Path) -> None:
     async with async_playwright() as driver:
         browser = await driver.chromium.launch(channel="chrome", headless=True)
@@ -203,36 +238,7 @@ async def verify_page(origin: str, result: dict, screenshot: Path) -> None:
             )
             require(response.ok, "无法回查网页会话的工具事件")
             events = (await response.json())["events"]
-            await page.locator(".process-fold > summary").first.click()
-            for tool, label, field, suffix in (
-                ("knowledge.search", "知识库检索", "query", "search"),
-                ("knowledge.get_chunk", "回查知识原文", "chunk_id", "chunk"),
-            ):
-                recorded = next(
-                    (
-                        event
-                        for event in events
-                        if event["type"] == "tool_call"
-                        and event.get("tool") == tool
-                        and event.get("status") == "ok"
-                    ),
-                    None,
-                )
-                require(recorded is not None, f"网页事件缺少 {tool} 成功记录")
-                value = recorded.get("query_scope", {}).get(field)
-                require(bool(value), f"网页事件缺少 {tool} 的公开请求参数")
-                entry = (
-                    page.locator(".observation")
-                    .filter(has=page.get_by_text(label, exact=True))
-                    .first
-                )
-                await expect(entry.get_by_text(label, exact=True)).to_be_visible()
-                await entry.get_by_role("button", name="展开或收起观测").click()
-                await expect(entry.get_by_text(value, exact=True).first).to_be_visible()
-                await expect(entry.get_by_text("kb-", exact=False).first).to_be_visible()
-                await entry.screenshot(
-                    path=screenshot.with_name(f"{screenshot.stem}-{suffix}{screenshot.suffix}")
-                )
+            await verify_knowledge_calls(page, events, screenshot)
         finally:
             await browser.close()
 

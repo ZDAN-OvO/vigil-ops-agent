@@ -769,10 +769,27 @@ class BrowserCases(unittest.TestCase):
         self.assert_no_errors()
 
     def test_knowledge_search_and_chunk_are_visible_after_reopening(self):
+        import asyncio
+        import importlib.util
         import json
+        from concurrent.futures import ThreadPoolExecutor
+        from tempfile import TemporaryDirectory
+
+        from aiops.config import PROJECT_ROOT
 
         fixture = self.fixture
         fixture.events["alert-demo"] = []
+        fixture.push(
+            "tool_call",
+            id="first-empty-search",
+            observation_id="obs-empty-search",
+            tool="knowledge.search",
+            lane="main",
+            status="empty",
+            query_scope={"query": "未找到的旧问题"},
+            observation='{"status":"no_match","hits":[]}',
+        )
+        fixture.push("message", role="assistant", text="换一个问题继续查找知识")
         query = "支付失败后应通知哪个值班角色"
         chunk_id = "a6ba7f87-8ce9-4750-80fe-c65c1628acaf"
         hit = {
@@ -793,6 +810,7 @@ class BrowserCases(unittest.TestCase):
         }
         fields = {
             "id": "knowledge-search",
+            "observation_id": "obs-knowledge-search",
             "tool": "knowledge.search",
             "lane": "main",
             "query_scope": {
@@ -813,15 +831,28 @@ class BrowserCases(unittest.TestCase):
         fixture.push(
             "tool_call",
             id="knowledge-chunk",
+            observation_id="obs-knowledge-chunk",
             tool="knowledge.get_chunk",
             lane="main",
             status="ok",
             query_scope={"chunk_id": chunk_id},
             observation=json.dumps({"status": "ok", "chunk": hit}, ensure_ascii=False),
         )
-        fixture.push("result", status="completed")
+        result = {
+            "session_id": "alert-demo",
+            "business_impact": "支付链路受到影响",
+            "notify_targets": ["交易值班"],
+        }
+        fixture.push(
+            "result",
+            status="completed",
+            business_impact=result["business_impact"],
+            notify_targets=result["notify_targets"],
+        )
         self.page.goto(fixture.url + PATH)
-        process = self.page.locator(".investigation-process")
+        process = self.page.locator(".investigation-process").filter(
+            has=self.page.locator('[data-observation-id="obs-knowledge-search"]')
+        )
         expect(process.locator("summary")).to_contain_text("知识")
         process.locator("summary").click()
         searches = process.locator(".observation")
@@ -839,6 +870,18 @@ class BrowserCases(unittest.TestCase):
         process.locator("summary").click()
         expect(process.locator(".observation")).to_have_count(2)
         expect(process.get_by_text("知识库检索", exact=True)).to_be_visible()
+        spec = importlib.util.spec_from_file_location(
+            "payment_verification", PROJECT_ROOT / "scripts/verify_payment_knowledge_e2e.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with TemporaryDirectory() as directory, ThreadPoolExecutor(max_workers=1) as executor:
+            screenshot = PROJECT_ROOT / directory / "knowledge-verification.png"
+            executor.submit(
+                asyncio.run, module.verify_page(fixture.url, result, screenshot)
+            ).result()
+            self.assertTrue(screenshot.with_stem(screenshot.stem + "-search").is_file())
+            self.assertTrue(screenshot.with_stem(screenshot.stem + "-chunk").is_file())
         self.assertEqual(fixture.posts, [])
         self.assert_no_errors()
 

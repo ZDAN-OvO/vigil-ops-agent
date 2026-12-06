@@ -176,7 +176,7 @@ function Observation({ event, jump, dismissJump, description, openProcess }: Jum
   return <Collapsible.Root render={<section ref={node} />} open={open} onOpenChange={(next) => {
     setOpen(next);
     if (!next && jump) dismissJump();
-  }} className="observation" data-status={status}>
+  }} className="observation" data-status={status} data-observation-id={event.observation_id ?? undefined}>
     <header className="observation-head">
       <div>
         <span>{tool}</span>{" · "}<Stamp className={color}>{state}</Stamp>
