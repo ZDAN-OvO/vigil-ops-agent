@@ -9,8 +9,10 @@ from langchain_core.tools import BaseTool
 
 from aiops.agent.tools import (
     assess_evidence,
+    knowledge_get_chunk,
     knowledge_get_runbook,
     knowledge_list_runbooks,
+    knowledge_search,
     kubernetes_list_deployments,
     kubernetes_list_events,
     kubernetes_list_logs,
@@ -21,7 +23,7 @@ from aiops.agent.tools import (
     request_action,
 )
 
-SUPPORTED_PROVIDERS = frozenset({"kubernetes", "prometheus"})
+SUPPORTED_PROVIDERS = frozenset({"kubernetes", "prometheus", "knowledge_mcp"})
 
 
 class ToolRegistrationError(RuntimeError):
@@ -47,6 +49,8 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
     ToolSpec("kubernetes_list_logs", kubernetes_list_logs, True, ("kubernetes",)),
     ToolSpec("knowledge_list_runbooks", knowledge_list_runbooks, True),
     ToolSpec("knowledge_get_runbook", knowledge_get_runbook, True),
+    ToolSpec("knowledge_search", knowledge_search, True, ("knowledge_mcp",)),
+    ToolSpec("knowledge_get_chunk", knowledge_get_chunk, True, ("knowledge_mcp",)),
     ToolSpec("manage_hypotheses", manage_hypotheses, False),
     ToolSpec("assess_evidence", assess_evidence, False),
     ToolSpec("request_action", request_action, False, ("kubernetes",)),
@@ -57,7 +61,7 @@ def tool_name(tool: BaseTool | Callable) -> str:
     return getattr(tool, "name", getattr(tool, "__name__", str(tool)))
 
 
-def build_registry() -> list[ToolSpec]:
+def build_registry(*, knowledge_mcp_enabled: bool = False) -> list[ToolSpec]:
     names = [spec.name for spec in TOOL_SPECS]
     if len(names) != len(set(names)):
         raise ToolRegistrationError("工具名称重复")
@@ -69,6 +73,8 @@ def build_registry() -> list[ToolSpec]:
             raise ToolRegistrationError(f"未知提供方：{sorted(unknown)}")
     enriched: list[ToolSpec] = []
     for spec in TOOL_SPECS:
+        if "knowledge_mcp" in spec.providers and not knowledge_mcp_enabled:
+            continue
         schema = getattr(spec.tool, "args_schema", None)
         enriched.append(
             replace(

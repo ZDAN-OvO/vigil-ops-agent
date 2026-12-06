@@ -7,7 +7,7 @@ from ipaddress import ip_address
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, SecretStr, model_validator
+from pydantic import AnyHttpUrl, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -50,6 +50,9 @@ class Settings(BaseSettings):
     tool_max_points: int = 2000
     tool_max_series: int = 200
     tool_max_items: int = 100
+    knowledge_mcp_url: AnyHttpUrl | None = None
+    knowledge_mcp_token: SecretStr | None = None
+    knowledge_mcp_timeout_seconds: float = Field(default=10.0, gt=0, allow_inf_nan=False)
 
     # 现有网关的 OpenAI 兼容端点，见 docs/adr/0010-model-gateway.md。
     # 模型 ID 必填，实际返回模型单独记录。
@@ -102,6 +105,11 @@ class Settings(BaseSettings):
     langfuse_public_key: SecretStr | None = None
     langfuse_secret_key: SecretStr | None = None
     langfuse_host: str = "https://cloud.langfuse.com"
+
+    @field_validator("knowledge_mcp_url", mode="before")
+    @classmethod
+    def normalize_knowledge_mcp_url(cls, value):
+        return value.strip() or None if isinstance(value, str) else value
 
     @model_validator(mode="after")
     def validate_web_url(self) -> "Settings":

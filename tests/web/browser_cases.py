@@ -1,7 +1,9 @@
 """通过独立同源服务在 Chrome 检查网页，不使用数据库或集群。"""
 
+import os
 import unittest
 from datetime import timedelta
+from pathlib import Path
 
 from fixture import CARD, LOCAL_PATH, SECRET, WHEN, Fixture
 from playwright.sync_api import expect, sync_playwright
@@ -639,6 +641,43 @@ class BrowserCases(unittest.TestCase):
         expect(self.page.get_by_text("模型调用失败", exact=True)).to_be_visible()
         expect(self.page.get_by_text("预算已用完", exact=True)).to_be_visible()
         expect(self.page.get_by_text("已取得初步观测", exact=True)).to_have_count(1)
+        self.assert_no_errors()
+
+    def test_unconfirmed_payment_report_in_reopened_session(self):
+        sid = "idle-demo"
+        advisory = "支付失败率上升，根因尚未确认。"
+        impact = "支付失败会影响下单转化，暂不能确定具体故障原因。"
+        target = "#vigil-trade-oncall"
+        self.fixture.push("result", sid, turn_id="older-turn", status="completed")
+        self.fixture.push(
+            "message", sid, role="user", text="支付失败率已升至 18%，请说明业务影响和通知对象。"
+        )
+        self.fixture.push(
+            "result",
+            sid,
+            status="completed",
+            outcome="inconclusive",
+            conclusion=None,
+            advisory_summary=advisory,
+            business_impact=impact,
+            notify_targets=[target],
+            schema_version=1,
+        )
+        for _ in range(2):
+            self.page.goto(self.fixture.url + f"/sessions/{sid}")
+            expect(self.page.get_by_text(advisory, exact=True)).to_have_count(1)
+            report = self.page.get_by_role("region", name="调查建议")
+            expect(report.get_by_text("业务影响", exact=True)).to_be_visible()
+            expect(report.get_by_text(impact, exact=True)).to_be_visible()
+            expect(report.get_by_text("通知对象", exact=True)).to_be_visible()
+            expect(report.get_by_text(target, exact=True)).to_be_visible()
+            self.page.goto(self.fixture.url + "/sessions/closed-demo")
+        self.page.goto(self.fixture.url + f"/sessions/{sid}")
+        expect(self.page.get_by_role("region", name="调查建议")).to_be_visible()
+        if output := os.environ.get("VIGIL_PAYMENT_BROWSER_SCREENSHOT"):
+            path = Path(output)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self.page.screenshot(path=path)
         self.assert_no_errors()
 
     def test_voided_historical_pod_card_uses_target_fields(self):

@@ -16,13 +16,13 @@ import uuid
 from dataclasses import replace
 from datetime import UTC, datetime
 from hashlib import sha256
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from langchain.tools import ToolRuntime
 from langchain_core.tools import tool
 from langgraph.types import interrupt
 from loguru import logger
-from pydantic import ValidationError
+from pydantic import Field, ValidationError
 
 from aiops.actions.executor import AutoExecutionError
 from aiops.actions.rollout_undo import ActionError
@@ -57,16 +57,19 @@ from aiops.contracts import (
     ToolRequestState,
 )
 from aiops.investigation.toolbox import (
+    LIVE_KNOWLEDGE_TOOLS,
     MAX_LOOKBACK_SECONDS,
     MAX_STEP_SECONDS,
     MIN_LOOKBACK_SECONDS,
     MIN_STEP_SECONDS,
+    KnowledgeSearchRequest,
     QueryRequest,
     observation,
 )
 from aiops.sessions.models import LeaseLost
 from aiops.sessions.projection import project_action_result, project_payload, public_resource_name
 from aiops.tools.base import ToolContext
+from aiops.tools.knowledge_mcp import KnowledgeType
 
 READ_TOOLS = (
     "prometheus_query_range",
@@ -77,6 +80,8 @@ READ_TOOLS = (
     "kubernetes_list_logs",
     "knowledge_list_runbooks",
     "knowledge_get_runbook",
+    "knowledge_search",
+    "knowledge_get_chunk",
 )
 
 READ_TOOL_KEYS = frozenset(name.replace("_", ".", 1) for name in READ_TOOLS)
@@ -120,7 +125,7 @@ def _query_scope(ctx: AgentContext, request: QueryRequest) -> dict[str, Any]:
             scope["step_seconds"] = request.step_seconds
         if request.expression:
             scope["criteria_withheld"] = True
-    elif request.tool == "knowledge.list_runbooks":
+    elif request.tool in {"knowledge.list_runbooks", "knowledge.search"}:
         if service := public_resource_name(request.selector):
             scope["service"] = service
         if request.expression or (request.selector and "service" not in scope):
@@ -162,6 +167,10 @@ def _result_summary(tool_name: str, data: Any) -> str | None:
         return f"返回 {len(items)} {units.get(tool_name, '条记录')}"
     if tool_name == "knowledge.get_runbook" and isinstance(data.get("id"), str):
         return "已读取 Runbook"
+    if tool_name == "knowledge.search":
+        return f"找到 {len(data['hits'])} 条知识库参考"
+    if tool_name == "knowledge.get_chunk":
+        return "已回查知识库参考"
     return None
 
 
@@ -170,6 +179,8 @@ def _is_empty(data: Any) -> bool:
     if data is None:
         return True
     if isinstance(data, dict):
+        if data.get("status") in ("no_match", "denied"):
+            return True
         if "series" in data:
             series = data.get("series") or []
             return not any(series_item.get("points") for series_item in series)
@@ -184,7 +195,11 @@ def _is_empty(data: Any) -> bool:
 
 
 async def _prepare_request(
-    runtime: ToolRuntime[AgentContext], tool_name: str, arguments: dict[str, Any]
+    runtime: ToolRuntime[AgentContext],
+    tool_name: str,
+    arguments: dict[str, Any],
+    *,
+    query_scope: dict[str, Any] | None = None,
 ) -> tuple[AgentContext, str, str | None]:
     """登记请求或返回已保存的结果；cached 非空表示这条工具调用应直接重放。"""
     ctx = runtime.context
@@ -260,7 +275,7 @@ async def _prepare_request(
         if inserted is False:
             message = _error("request_in_flight", "同一请求正在执行，请等待已登记的回执。")
             return
-        if tx is not None and tool_name in READ_TOOL_KEYS:
+        if tx is not None and query_scope is not None:
             await tx.append_event(
                 "tool_call",
                 {
@@ -269,7 +284,7 @@ async def _prepare_request(
                     "lane": tx.turn.lane,
                     "delegated": CURRENT_DELEGATION.get() is not None,
                     "summary": "正在查询",
-                    "query_scope": _query_scope(ctx, QueryRequest.model_validate(arguments)),
+                    "query_scope": query_scope,
                     "status": "running",
                     "observation_id": None,
                 },
@@ -415,7 +430,12 @@ async def _run_read(
     ledger_id = raw_id
     if ctx.scope is not None and delegation_id:
         ledger_id = delegated_call_id(delegation_id, raw_id)
-    repeated = await _find_repeated_request(ctx, tool_name, request, ledger_id)
+    arguments = request.model_dump()
+    repeated = (
+        None
+        if tool_name in LIVE_KNOWLEDGE_TOOLS
+        else await _find_repeated_request(ctx, tool_name, request, ledger_id)
+    )
     if (
         repeated is not None
         and isinstance(repeated.result, dict)
@@ -431,7 +451,7 @@ async def _run_read(
                             investigation_id=ctx.investigation_id,
                             tool_call_id=ledger_id,
                             tool=tool_name,
-                            arguments=request.model_dump(),
+                            arguments=arguments,
                             state=ToolRequestState.RUNNING,
                             started_at=datetime.now(UTC),
                         )
@@ -445,14 +465,16 @@ async def _run_read(
                             error_code=repeated.error_code,
                         )
             return str(cached)
-    ctx, call_id, cached = await _prepare_request(runtime, tool_name, request.model_dump())
+    query_scope = _query_scope(ctx, request)
+    ctx, call_id, cached = await _prepare_request(
+        runtime, tool_name, arguments, query_scope=query_scope
+    )
     if cached is not None:
         return cached
     if ctx.scope is not None and await cancel_requested(ctx):
         raise RunCancelled("任务收到取消请求")
     await ctx.ensure_active()
     check_delegation_active()
-    query_scope = _query_scope(ctx, request)
     try:
         result = await ctx.toolbox.run(_tool_context(ctx), ctx.window, request)
     except LeaseLost:
@@ -551,7 +573,7 @@ async def _run_read(
         query=public_query,
     )
     ctx.progress.record(tool_name)
-    if tool_name.startswith("knowledge."):
+    if tool_name in {"knowledge.list_runbooks", "knowledge.get_runbook"}:
         for runbook_id in _runbook_ids(result.data):
             if runbook_id not in ctx.progress.runbook_ids:
                 ctx.progress.runbook_ids.append(runbook_id)
@@ -562,7 +584,7 @@ async def _find_repeated_request(
     ctx: AgentContext, tool_name: str, request: QueryRequest, call_id: str
 ) -> ToolRequest | None:
     """同参读取复用已保存结果；可重试失败只按原 call ID 重放。"""
-    payload = request.model_dump()
+    arguments = request.model_dump()
     requests = await ctx.store.list_tool_requests(ctx.investigation_id)
     if any(item.tool_call_id == call_id for item in requests):
         return None
@@ -577,7 +599,7 @@ async def _find_repeated_request(
                 continue
         if (
             item.tool == tool_name
-            and item.arguments == payload
+            and item.arguments == arguments
             and item.state in TERMINAL_LEDGER_STATES
         ):
             return item
@@ -704,6 +726,39 @@ async def knowledge_get_runbook(runbook_id: str, runtime: ToolRuntime[AgentConte
         runtime,
         tool_name="knowledge.get_runbook",
         request=_query("knowledge.get_runbook", involved_name=runbook_id),
+    )
+
+
+@tool
+async def knowledge_search(
+    query: Annotated[str, Field(min_length=1, max_length=4000)],
+    runtime: ToolRuntime[AgentContext],
+    knowledge_types: Annotated[list[KnowledgeType] | None, Field(min_length=1)] = None,
+    service: Annotated[str | None, Field(min_length=1)] = None,
+    top_k: Annotated[int | None, Field(ge=1, le=20)] = None,
+) -> str:
+    """检索业务知识、操作约束和手册。命中内容仅供参考，不能作为证据或授权。"""
+    return await _run_read(
+        runtime,
+        tool_name="knowledge.search",
+        request=KnowledgeSearchRequest(
+            expression=query,
+            selector=service or "",
+            knowledge_types=knowledge_types,
+            top_k=top_k,
+        ),
+    )
+
+
+@tool
+async def knowledge_get_chunk(
+    chunk_id: Annotated[str, Field(min_length=1)], runtime: ToolRuntime[AgentContext]
+) -> str:
+    """回查本轮检索到的 chunk_id。服务会重新确认权限、版本、审核状态和有效期。"""
+    return await _run_read(
+        runtime,
+        tool_name="knowledge.get_chunk",
+        request=_query("knowledge.get_chunk", involved_name=chunk_id),
     )
 
 
@@ -936,7 +991,7 @@ async def assess_evidence(
 ) -> str:
     """把观测关联到假设：supporting/refuting/neutral，并写依据；可同时更新假设状态。
 
-    空结果和查询失败不能作为 supporting/refuting；runbook 只是参考，不能当证据。
+    空结果、查询失败和知识库参考资料不能作为 supporting/refuting 证据。
     """
     payload = {"links": links, "hypothesis_updates": hypothesis_updates}
     ctx, call_id, cached = await _prepare_request(runtime, "assess_evidence", payload)
@@ -1018,7 +1073,7 @@ async def _assess_evidence(
         if observation_item.source == "knowledge" and link.relation != "neutral":
             message = _error(
                 "knowledge_not_evidence",
-                "runbook 是待核实的参考，不能作为 supporting/refuting 证据",
+                "知识库参考资料（含 runbook）不能作为 supporting/refuting 证据",
             )
             await _finish_request(
                 ctx,
@@ -1314,7 +1369,7 @@ async def _validate_action_references(ctx: AgentContext, args: RequestActionArgs
         if item is None:
             return f"观测不存在或不属于本次调查：{evidence_id}"
         if item.source == "knowledge":
-            return "runbook 不能作为写操作依据"
+            return "知识库参考资料（含 runbook）不能作为写操作依据"
         if item.status is not ObservationStatus.OK:
             return f"观测 {evidence_id} 没有取到数据，不能作为写操作依据"
         if evidence_id not in supporting:
@@ -1823,6 +1878,8 @@ __all__ = [
     "assess_evidence",
     "knowledge_get_runbook",
     "knowledge_list_runbooks",
+    "knowledge_get_chunk",
+    "knowledge_search",
     "kubernetes_list_deployments",
     "kubernetes_list_events",
     "kubernetes_list_logs",

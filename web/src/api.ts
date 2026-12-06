@@ -161,7 +161,11 @@ export type SessionEvent =
       evidence_id?: string; id?: string; observation_id?: string;
       hypothesis_id?: string; relation?: "supporting" | "refuting" | "neutral"; rationale?: string;
     }>
-  | EventOf<"result", { status: string; summary?: string; delegations?: PublicDelegation[] }>;
+  | EventOf<"result", {
+      status: string; summary?: string; delegations?: PublicDelegation[];
+      conclusion?: string | null; advisory_summary?: string | null;
+      business_impact?: string | null; notify_targets?: string[];
+    }>;
 
 export interface EventPage {
   next_after_seq: number;

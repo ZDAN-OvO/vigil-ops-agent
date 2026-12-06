@@ -75,6 +75,8 @@ class ReportDraft(Strict):
 
     conclusion: str = Field(description="根因候选；没有确认时写明确的未知边界")
     root_cause_confirmed: bool
+    business_impact: str = Field(default="", description="有依据的业务影响，如受影响的用户或流程")
+    notify_targets: list[str] = Field(default_factory=list, description="应通知的角色或团队")
     supporting_observation_ids: list[str] = Field(default_factory=list)
     contradictory_observation_ids: list[str] = Field(default_factory=list)
     candidate_hypothesis_ids: list[str] = Field(

@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from aiops.contracts import TimeRange, ToolError, ToolResult
 from aiops.tools.base import ToolContext
+from aiops.tools.knowledge_mcp import KnowledgeMCPClient, KnowledgeType
 from aiops.tools.kubernetes import KubernetesRead
 from aiops.tools.prometheus import PrometheusClient
 
@@ -20,6 +21,7 @@ MIN_STEP_SECONDS = 5
 MAX_STEP_SECONDS = 300
 MAX_SELECTOR_LENGTH = 200
 MAX_RUNBOOK_ITEMS = 3
+LIVE_KNOWLEDGE_TOOLS = frozenset({"knowledge.search", "knowledge.get_chunk"})
 
 
 class QueryRequest(BaseModel):
@@ -37,6 +39,8 @@ class QueryRequest(BaseModel):
         "kubernetes.list_logs",
         "knowledge.list_runbooks",
         "knowledge.get_runbook",
+        "knowledge.search",
+        "knowledge.get_chunk",
     ]
     purpose: str = ""
     expression: str = ""
@@ -44,6 +48,12 @@ class QueryRequest(BaseModel):
     step_seconds: int = 0
     selector: str = ""
     involved_name: str = ""
+
+
+class KnowledgeSearchRequest(QueryRequest):
+    tool: Literal["knowledge.search"] = "knowledge.search"
+    knowledge_types: list[KnowledgeType] | None = Field(default=None, min_length=1)
+    top_k: int | None = Field(default=None, ge=1, le=20)
 
 
 class ToolboxProtocol(Protocol):
@@ -88,10 +98,12 @@ class Toolbox:
         prometheus: PrometheusClient,
         kubernetes: KubernetesRead,
         runbooks: RunbookReader | None = None,
+        knowledge_mcp: KnowledgeMCPClient | None = None,
     ) -> None:
         self._prometheus = prometheus
         self._kubernetes = kubernetes
         self._runbooks = runbooks
+        self._knowledge_mcp = knowledge_mcp
 
     async def run(
         self, context: ToolContext, time_range: TimeRange, request: QueryRequest
@@ -126,7 +138,49 @@ class Toolbox:
                 return await self._list_runbooks(time_range, request)
             case "knowledge.get_runbook":
                 return await self._get_runbook(time_range, request)
+            case "knowledge.search" | "knowledge.get_chunk":
+                return await self._call_knowledge_mcp(context, time_range, request)
         return _invalid(request, time_range, f"未注册的工具：{request.tool}")
+
+    async def _call_knowledge_mcp(
+        self, context: ToolContext, time_range: TimeRange, request: QueryRequest
+    ) -> ToolResult:
+        tool = "knowledge_search" if request.tool == "knowledge.search" else "knowledge_get_chunk"
+        if tool == "knowledge_search":
+            arguments: dict = {"query": request.expression}
+            if isinstance(request, KnowledgeSearchRequest):
+                if request.knowledge_types is not None:
+                    arguments["knowledge_types"] = request.knowledge_types
+                if request.top_k is not None:
+                    arguments["top_k"] = request.top_k
+            if request.selector:
+                arguments["service"] = request.selector
+        else:
+            arguments = {"chunk_id": request.involved_name}
+        if self._knowledge_mcp is None:
+            result = ToolError(
+                code="knowledge_disabled", message="知识库 MCP 未配置", retryable=False
+            )
+        elif reason := context.abort_reason():
+            result = ToolError(
+                code=reason, message="知识库查询已停止", retryable=reason == "timeout"
+            )
+        else:
+            result = await self._knowledge_mcp.call(tool, arguments, remaining=context.remaining())
+        call_id = uuid.uuid4().hex
+        error = result if isinstance(result, ToolError) else None
+        data = result if isinstance(result, dict) else None
+        raw = context.persist_raw(call_id, data) if data is not None else None
+        return ToolResult(
+            tool_call_id=call_id,
+            source="knowledge",
+            query=request.model_dump(),
+            time_range=time_range,
+            collected_at=datetime.now(UTC),
+            data=data,
+            error=error,
+            raw_ref=raw.ref if raw else None,
+        )
 
     def _knowledge_result(
         self, request: QueryRequest, time_range: TimeRange, data: dict

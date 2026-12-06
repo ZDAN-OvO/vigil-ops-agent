@@ -10,12 +10,31 @@ from aiops.config import PROJECT_ROOT
 LINK = re.compile(r"\]\(([^)\s]+)\)")
 REMOVED = re.compile(
     r"aiops eval|aiops explain|--mode rules|RulesBaseline|langchain_gate"
-    r"|ROADMAP\.md|demos/|(decisions|milestone|mvp|iterations|eval|claims|migration"
-    r"|architecture|contracts|usage|roadmap)\.md|docs/README\.md"
+    r"|ROADMAP\.md|demos/|(?<![\w-])(?:decisions|milestone|mvp|iterations|eval|claims|migration"
+    r"|architecture|contracts|usage|roadmap)\.md(?![\w.-])|docs/README\.md"
     r"|eval/scenarios\.json|docs/specs/|docs/agents/"
 )
 
 TEMPORARY = re.compile(r"(?<![\w-])(?:PLAN|TODO_[^\s/`<>()]+)\.md(?![\w.-])")
+
+
+def test_removed_material_matches_complete_filenames():
+    for name in (
+        "decisions",
+        "milestone",
+        "mvp",
+        "iterations",
+        "eval",
+        "claims",
+        "migration",
+        "architecture",
+        "contracts",
+        "usage",
+        "roadmap",
+    ):
+        assert REMOVED.search(f"[旧资料](../docs/{name}.md)")
+    assert REMOVED.search("运行 aiops eval")
+    assert not REMOVED.search("[共享中间件迁移手册](../docs/middleware-migration.md)")
 
 
 def _current_docs() -> list[Path]:

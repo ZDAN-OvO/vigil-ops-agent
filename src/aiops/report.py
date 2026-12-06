@@ -90,6 +90,9 @@ class Report:
     needs_human: list[str] = field(default_factory=list)
     prediction: dict[str, Any] | None = None
     model_summary_completed: bool = True
+    advisory_summary: str | None = None
+    business_impact: str | None = None
+    notify_targets: list[str] = field(default_factory=list)
 
     @property
     def recovered(self) -> bool:
