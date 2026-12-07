@@ -1,0 +1,25 @@
+services:
+  vigil-kb:
+    image: vigil-kb:0.1
+    build: .
+    container_name: vigil-kb-0_1
+    env_file:
+      - ${KB_ENV_FILE:?请设置知识库环境配置文件的路径}
+    environment:
+      KB_HOST: 0.0.0.0
+      KB_PORT: 8095
+    ports:
+      - "127.0.0.1:8095:8095"
+    networks:
+      - windocker_middleware
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import ProxyHandler, build_opener; build_opener(ProxyHandler({})).open('http://127.0.0.1:8095/healthz', timeout=3).close()"]
+      interval: 15s
+      timeout: 4s
+      retries: 3
+
+networks:
+  windocker_middleware:
+    external: true
+    name: ${KB_DOCKER_NETWORK:-windocker_middleware_default}

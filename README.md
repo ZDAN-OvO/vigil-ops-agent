@@ -24,3 +24,4 @@ uv run --frozen vigil "checkoutservice 现在健康吗？"
 - [操作手册](docs/USAGE.md)
 - [实验环境](env/README.md)
 - [故障演练](faults/README.md)
+- [独立业务知识库 MCP 服务](knowledge/README.md)
