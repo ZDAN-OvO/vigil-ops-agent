@@ -220,6 +220,13 @@ def _text_event(event: SessionEvent) -> str | None:
             return "巡检摘要 " + _json(project_session_event(event), indent=2)
         case "remediation_progress":
             return f"动作 {fields['card_id']} 观察中，已收集 {fields['slots_collected']} 个时段"
+        case "result" if fields.get("business_impact") or fields.get("notify_targets"):
+            lines = []
+            if impact := fields.get("business_impact"):
+                lines.append(f"业务影响  {impact}")
+            if targets := fields.get("notify_targets"):
+                lines.append("通知对象  " + "、".join(targets))
+            return "\n".join(lines)
         case "result" if fields["exit_code"] == 1 or (
             fields["exit_code"] != 0 and fields.get("lane") != "side"
         ):

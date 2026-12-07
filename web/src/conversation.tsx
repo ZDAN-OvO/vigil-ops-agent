@@ -7,7 +7,7 @@ import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { Access, CardEvent, Decision, DeliveryEvent, SessionEvent } from "./api";
 import { Card } from "./card";
-import { type ConversationRow, type MessageEvent, projectConversation } from "./conversation-projection";
+import { type ConversationRow, hasReportDetails, type MessageEvent, projectConversation } from "./conversation-projection";
 import { InspectionSummary } from "./inspection-summary";
 import { DelegationDetails, Evidence, HypothesisDetails, type ObservationJump, ProcessDetails } from "./investigation-details";
 import { Stamp, time } from "./ui";
@@ -152,6 +152,18 @@ export function Conversation({ events, access, anchor, notice, decide }: Convers
             <Stamp className={failed ? "danger" : "warn"}>{failed ? "运行失败" : "预算已用完"}</Stamp>
             {event.summary && !row.repeatedSummary && <p>{event.summary}</p>}
           </div>}
+          {hasReportDetails(event, row.repeatedSummary) && <section className="message" aria-label="调查建议">
+            {event.conclusion === null && event.advisory_summary && !row.repeatedSummary &&
+              <p>{event.advisory_summary}</p>}
+            {event.business_impact && <>
+              <Stamp>业务影响</Stamp>
+              <p>{event.business_impact}</p>
+            </>}
+            {!!event.notify_targets?.length && <>
+              <Stamp>通知对象</Stamp>
+              <ul>{event.notify_targets.map((target, index) => <li key={index}>{target}</li>)}</ul>
+            </>}
+          </section>}
           {!!event.delegations?.length && <DelegationDetails delegations={event.delegations}
             observationFor={(id) => projection.observationFor(event, id)} reveal={setJump} />}
         </>;

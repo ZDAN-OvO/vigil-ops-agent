@@ -1,7 +1,9 @@
 """通过独立同源服务在 Chrome 检查网页，不使用数据库或集群。"""
 
+import os
 import unittest
 from datetime import timedelta
+from pathlib import Path
 
 from fixture import CARD, LOCAL_PATH, SECRET, WHEN, Fixture
 from playwright.sync_api import expect, sync_playwright
@@ -641,6 +643,43 @@ class BrowserCases(unittest.TestCase):
         expect(self.page.get_by_text("已取得初步观测", exact=True)).to_have_count(1)
         self.assert_no_errors()
 
+    def test_unconfirmed_payment_report_in_reopened_session(self):
+        sid = "idle-demo"
+        advisory = "支付失败率上升，根因尚未确认。"
+        impact = "支付失败会影响下单转化，暂不能确定具体故障原因。"
+        target = "#vigil-trade-oncall"
+        self.fixture.push("result", sid, turn_id="older-turn", status="completed")
+        self.fixture.push(
+            "message", sid, role="user", text="支付失败率已升至 18%，请说明业务影响和通知对象。"
+        )
+        self.fixture.push(
+            "result",
+            sid,
+            status="completed",
+            outcome="inconclusive",
+            conclusion=None,
+            advisory_summary=advisory,
+            business_impact=impact,
+            notify_targets=[target],
+            schema_version=1,
+        )
+        for _ in range(2):
+            self.page.goto(self.fixture.url + f"/sessions/{sid}")
+            expect(self.page.get_by_text(advisory, exact=True)).to_have_count(1)
+            report = self.page.get_by_role("region", name="调查建议")
+            expect(report.get_by_text("业务影响", exact=True)).to_be_visible()
+            expect(report.get_by_text(impact, exact=True)).to_be_visible()
+            expect(report.get_by_text("通知对象", exact=True)).to_be_visible()
+            expect(report.get_by_text(target, exact=True)).to_be_visible()
+            self.page.goto(self.fixture.url + "/sessions/closed-demo")
+        self.page.goto(self.fixture.url + f"/sessions/{sid}")
+        expect(self.page.get_by_role("region", name="调查建议")).to_be_visible()
+        if output := os.environ.get("VIGIL_PAYMENT_BROWSER_SCREENSHOT"):
+            path = Path(output)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self.page.screenshot(path=path)
+        self.assert_no_errors()
+
     def test_voided_historical_pod_card_uses_target_fields(self):
         event = self.fixture.events["alert-demo"][-1]
         event["action"] = "restart_pod"
@@ -727,6 +766,123 @@ class BrowserCases(unittest.TestCase):
         expect(self.page.get_by_text("已排队 · 等待送达")).to_be_visible()
         expect(self.page.locator("#session-title")).to_have_text("查一下当前运行状态")
         self.assertEqual([action for action, _ in self.fixture.posts], ["create", "messages"])
+        self.assert_no_errors()
+
+    def test_knowledge_search_and_chunk_are_visible_after_reopening(self):
+        import asyncio
+        import importlib.util
+        import json
+        from concurrent.futures import ThreadPoolExecutor
+        from tempfile import TemporaryDirectory
+
+        from aiops.config import PROJECT_ROOT
+
+        fixture = self.fixture
+        fixture.events["alert-demo"] = []
+        fixture.push(
+            "tool_call",
+            id="first-empty-search",
+            observation_id="obs-empty-search",
+            tool="knowledge.search",
+            lane="main",
+            status="empty",
+            query_scope={"query": "未找到的旧问题"},
+            observation='{"status":"no_match","hits":[]}',
+        )
+        fixture.push("message", role="assistant", text="换一个问题继续查找知识")
+        query = "支付失败后应通知哪个值班角色"
+        chunk_id = "a6ba7f87-8ce9-4750-80fe-c65c1628acaf"
+        hit = {
+            "document_id": "kb-001",
+            "version_id": "bb332fce-2d82-49b0-87aa-41ff1e34340f",
+            "chunk_id": chunk_id,
+            "source": "kb-001-service-map.md",
+            "section_or_page": "负责人 · 第 42–46 行",
+            "knowledge_type": "business_knowledge",
+            "environment": "vigil-shop",
+            "effective_from": None,
+            "effective_to": None,
+            "review_status": "approved",
+            "score": 0.9329,
+            "retrieved_at": WHEN.isoformat(),
+            "evidence_eligible": False,
+            "content": "下单主链路（checkout/payment）｜交易值班｜#vigil-trade-oncall",
+        }
+        fields = {
+            "id": "knowledge-search",
+            "observation_id": "obs-knowledge-search",
+            "tool": "knowledge.search",
+            "lane": "main",
+            "query_scope": {
+                "query": query,
+                "knowledge_types": ["business_knowledge"],
+                "service": "paymentservice",
+                "top_k": 5,
+            },
+        }
+        fixture.push("tool_call", status="running", **fields)
+        fixture.push(
+            "tool_call",
+            status="ok",
+            summary="找到 1 条知识库参考",
+            observation=json.dumps({"status": "ok", "hits": [hit]}, ensure_ascii=False),
+            **fields,
+        )
+        fixture.push(
+            "tool_call",
+            id="knowledge-chunk",
+            observation_id="obs-knowledge-chunk",
+            tool="knowledge.get_chunk",
+            lane="main",
+            status="ok",
+            query_scope={"chunk_id": chunk_id},
+            observation=json.dumps({"status": "ok", "chunk": hit}, ensure_ascii=False),
+        )
+        result = {
+            "session_id": "alert-demo",
+            "business_impact": "支付链路受到影响",
+            "notify_targets": ["交易值班"],
+        }
+        fixture.push(
+            "result",
+            status="completed",
+            business_impact=result["business_impact"],
+            notify_targets=result["notify_targets"],
+        )
+        self.page.goto(fixture.url + PATH)
+        process = self.page.locator(".investigation-process").filter(
+            has=self.page.locator('[data-observation-id="obs-knowledge-search"]')
+        )
+        expect(process.locator("summary")).to_contain_text("知识")
+        process.locator("summary").click()
+        searches = process.locator(".observation")
+        expect(searches).to_have_count(2)
+        expect(searches.nth(0).get_by_text("知识库检索", exact=True)).to_be_visible()
+        expect(searches.nth(1).get_by_text("回查知识原文", exact=True)).to_be_visible()
+        searches.nth(0).get_by_role("button", name="展开或收起观测").click()
+        expect(searches.nth(0).get_by_text(query, exact=True)).to_be_visible()
+        expect(searches.nth(0).get_by_text("kb-001-service-map.md", exact=False)).to_be_visible()
+        expect(searches.nth(0).get_by_text(hit["content"], exact=True)).to_be_visible()
+        searches.nth(1).get_by_role("button", name="展开或收起观测").click()
+        expect(searches.nth(1).get_by_text(chunk_id, exact=True).first).to_be_visible()
+        expect(searches.nth(1).get_by_text(hit["content"], exact=True)).to_be_visible()
+        self.page.reload()
+        process.locator("summary").click()
+        expect(process.locator(".observation")).to_have_count(2)
+        expect(process.get_by_text("知识库检索", exact=True)).to_be_visible()
+        spec = importlib.util.spec_from_file_location(
+            "payment_verification", PROJECT_ROOT / "scripts/verify_payment_knowledge_e2e.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with TemporaryDirectory() as directory, ThreadPoolExecutor(max_workers=1) as executor:
+            screenshot = PROJECT_ROOT / directory / "knowledge-verification.png"
+            executor.submit(
+                asyncio.run, module.verify_page(fixture.url, result, screenshot)
+            ).result()
+            self.assertTrue(screenshot.with_stem(screenshot.stem + "-search").is_file())
+            self.assertTrue(screenshot.with_stem(screenshot.stem + "-chunk").is_file())
+        self.assertEqual(fixture.posts, [])
         self.assert_no_errors()
 
     def test_process_groups_keep_messages_and_approval_in_order_on_replay(self):

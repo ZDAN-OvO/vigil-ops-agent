@@ -60,6 +60,7 @@ from aiops.agent.middleware import (
 from aiops.agent.model_origin import GatewayChatOpenAI
 from aiops.agent.prompts import (
     CONVERSATION_PROMPT,
+    KNOWLEDGE_MCP_GUIDE,
     SIDE_PROMPT,
     SYSTEM_PROMPT,
     correction_message,
@@ -101,6 +102,7 @@ from aiops.sessions.checkpoint import (
     SessionCheckpointer,
 )
 from aiops.sessions.models import LeaseLost, SessionClosed, SessionEvent
+from aiops.sessions.projection import project_text
 from aiops.skills import (
     SkillLoadError,
     SkillSpec,
@@ -111,9 +113,6 @@ from aiops.skills import (
 )
 from aiops.tools.registry import build_registry, read_only_names, select_tools, tool_name
 from aiops.tracing import configure_tracing, tracing_callbacks
-
-AGENT_TOOLS = select_tools(build_registry())
-READ_ONLY_TOOLS = select_tools(build_registry(), read_only=True)
 
 SUBAGENT_PROMPT = """你是主调查 Agent 委派的只读调查员。
 
@@ -170,6 +169,8 @@ class LangChainInvestigation:
         if settings.model_name is None:
             raise ValueError("未配置 VIGIL_MODEL_NAME")
         self._settings = settings
+        self._knowledge_enabled = settings.knowledge_mcp_url is not None
+        self._registry = build_registry(knowledge_mcp_enabled=self._knowledge_enabled)
         self._scope = scope
         self._store = store
         self._dsn = dsn
@@ -264,6 +265,9 @@ class LangChainInvestigation:
     def _skill_backend(self) -> SkillFilesystemBackend:
         return SkillFilesystemBackend(root_dir=str(self._settings.skills_path), virtual_mode=True)
 
+    def _tool_prompt(self, prompt: str) -> str:
+        return prompt + KNOWLEDGE_MCP_GUIDE if self._knowledge_enabled else prompt
+
     def _saver(self):
         """显式允许结构化报告类型；严格 msgpack 模式下也能恢复 checkpoint。"""
         return AsyncPostgresSaver.from_conn_string(
@@ -272,17 +276,16 @@ class LangChainInvestigation:
         )
 
     def _build_subagent_app(self, catalog: Sequence[SkillSpec]):
-        allowed = read_only_names(build_registry()) | {"read_file"}
-        leaked = [
-            name for name in (tool_name(tool) for tool in READ_ONLY_TOOLS) if name not in allowed
-        ]
+        tools = select_tools(self._registry, read_only=True)
+        allowed = read_only_names(self._registry) | {"read_file"}
+        leaked = [name for name in (tool_name(tool) for tool in tools) if name not in allowed]
         if "request_action" in allowed or leaked:
             raise ReadOnlyViolation(f"子 Agent 工具越界：{leaked or ['request_action']}")
         backend = self._skill_backend()
         return create_agent(
             self._subagent_model or self._model,
-            tools=READ_ONLY_TOOLS,
-            system_prompt=SUBAGENT_PROMPT,
+            tools=tools,
+            system_prompt=self._tool_prompt(SUBAGENT_PROMPT),
             middleware=[
                 ReadOnlyGuardMiddleware(allowed),
                 SkillReadMiddleware(catalog),
@@ -335,21 +338,21 @@ class LangChainInvestigation:
                 )
             ]
         )
-        tools = READ_ONLY_TOOLS if side else AGENT_TOOLS
+        tools = select_tools(self._registry, read_only=True if side else None)
         prompt = SIDE_PROMPT if side else CONVERSATION_PROMPT if self._scope else SYSTEM_PROMPT
         # 会话 checkpoint 只序列化普通字典；收尾仍由 ReportDraft 严格验证。
         schema = ReportDraft.model_json_schema() if self._scope else ReportDraft
         return create_agent(
             self._model,
             tools=tools,
-            system_prompt=prompt,
+            system_prompt=self._tool_prompt(prompt),
             response_format=None
             if side
             else ToolStrategy(schema, handle_errors=self._guard.handle),
             middleware=[
                 *([DialogueMiddleware()] if self._scope else []),
                 *(
-                    [ReadOnlyGuardMiddleware(read_only_names(build_registry()) | {"read_file"})]
+                    [ReadOnlyGuardMiddleware(read_only_names(self._registry) | {"read_file"})]
                     if side
                     else []
                 ),
@@ -994,7 +997,7 @@ class LangChainInvestigation:
             if item is None:
                 problems.append(f"引用了不存在的观测：{observation_id}")
             elif item.source == "knowledge":
-                problems.append(f"runbook 不能作为根因证据：{observation_id}")
+                problems.append(f"知识库参考资料（含 runbook）不能作为根因证据：{observation_id}")
             elif item.status is not ObservationStatus.OK:
                 problems.append(f"观测 {observation_id} 没有取到数据，不能作为证据")
         return problems
@@ -1082,6 +1085,7 @@ class LangChainInvestigation:
             termination_reason=termination_reason,
             answer=answer,
             model_summary_completed=model_summary_completed,
+            draft=draft,
         )
 
     async def _abort(
@@ -1115,7 +1119,19 @@ class LangChainInvestigation:
         termination_reason: str | None,
         answer: str,
         model_summary_completed: bool,
+        draft: ReportDraft | None = None,
     ) -> Report:
+        project = self._scope.project_text if self._scope is not None else project_text
+        advisory_summary = None
+        business_impact = None
+        notify_targets = []
+        if draft is not None:
+            if not draft.root_cause_confirmed:
+                advisory_summary = project(draft.conclusion.strip()) or None
+            business_impact = project(draft.business_impact.strip()) or None
+            notify_targets = [
+                project(item.strip()) for item in draft.notify_targets if item.strip()
+            ]
         side_question = ""
         if self._scope is not None and self._scope.turn.lane == "side":
             first = await self._scope.sessions.get_input(self._scope.turn.first_input_id)
@@ -1146,7 +1162,7 @@ class LangChainInvestigation:
                     if code is TerminationCode.BUDGET_EXHAUSTED
                     else (1 if status is InvestigationStatus.ABORTED else 0)
                 )
-                summary = self._scope.project_text(answer or detail or "本轮完成")
+                summary = advisory_summary or project(answer or detail or "本轮完成")
                 if answer and exit_code in (0, 4):
                     await tx.append_event(
                         "message", {"role": "assistant", "text": summary, "lane": tx.turn.lane}
@@ -1161,6 +1177,10 @@ class LangChainInvestigation:
                         else "completed"
                     ),
                     "summary": summary,
+                    "conclusion": project(conclusion) if conclusion is not None else None,
+                    "advisory_summary": advisory_summary,
+                    "business_impact": business_impact,
+                    "notify_targets": notify_targets,
                     "exit_code": exit_code,
                     "investigation_id": self._investigation_id,
                     "termination_code": code.value,
@@ -1184,7 +1204,13 @@ class LangChainInvestigation:
                     result["exit_code"] = 3
                 context.progress.result_event = await tx.append_event("result", result)
                 await tx.set_turn_state("aborted" if exit_code == 1 else "completed")
-        return await self._report(context, model_summary_completed=model_summary_completed)
+        return await self._report(
+            context,
+            model_summary_completed=model_summary_completed,
+            advisory_summary=advisory_summary,
+            business_impact=business_impact,
+            notify_targets=notify_targets,
+        )
 
     async def _audit(self, status, outcome, code, detail: str, *, ledger: Store) -> None:
         await ledger.append_audit(
@@ -1207,7 +1233,15 @@ class LangChainInvestigation:
 
     # ------------------------------------------------------------------ 报告
 
-    async def _report(self, context: AgentContext, *, model_summary_completed: bool) -> Report:
+    async def _report(
+        self,
+        context: AgentContext,
+        *,
+        model_summary_completed: bool,
+        advisory_summary: str | None = None,
+        business_impact: str | None = None,
+        notify_targets: list[str] | None = None,
+    ) -> Report:
         saved = await self._store.get_investigation(self._investigation_id)
         if saved is None:
             raise LookupError(f"调查不存在：{self._investigation_id}")
@@ -1304,6 +1338,9 @@ class LangChainInvestigation:
             needs_human=needs_human,
             prediction=prediction,
             model_summary_completed=model_summary_completed,
+            advisory_summary=advisory_summary,
+            business_impact=business_impact,
+            notify_targets=notify_targets or [],
         )
 
 

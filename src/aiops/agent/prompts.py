@@ -8,8 +8,8 @@ from typing import Any
 INVESTIGATION_RULES = """故障调查规则：
 1. 先看事件与已有观测，提出可被观测区分的假设，再用只读工具取证。
 2. 每条观测都有 observation id。判定证据时只能用本次工具实际返回的 id。
-3. 空结果表示“这次没取到数据”，不是反证；查询失败不是证据。runbook 只是待核实的参考，
-   不能单独支撑根因，也不能作为动作依据。
+3. 空结果表示“这次没取到数据”，空结果和查询失败均不能作为证据。知识库参考资料只能提供
+   背景信息，不能充当现场证据或动作依据。
 4. 事件带对象 UID 和发生时间。判断“动作是否有效”或“故障是否持续”时，事件类证据必须核对
    发生时间与对象 UID；不同 UID 的历史事件只能作背景，不能证明本轮动作无效。日志、业务
    请求与 Service 观测按采集时间和目标工作负载关联，不能因为拿不到 UID 就丢掉有效业务证据。
@@ -25,6 +25,7 @@ INVESTIGATION_RULES = """故障调查规则：
 10. 结束前调用结构化报告工具，引用真实 observation id，写清证据边界、已知矛盾和剩余未知。
    没有确认根因时明确写未知，不要编造结论；同时用 candidate_hypothesis_ids 列出仍在考虑的
    候选假设及其状态依据。
+   有依据时，把业务影响写入 business_impact，把应通知的角色或团队逐项写入 notify_targets。
 11. 只使用中文表达，不要输出与任务无关的过程说明。
 12. 工具调用预算有限，assess_evidence 与 request_action 也计入。找到关键观测（Service
     selector、镜像或 revision、OOMKilled、错误日志）后立即用 assess_evidence 固定关系，
@@ -63,6 +64,14 @@ SIDE_PROMPT = """你是 Kubernetes 只读问答 Agent。请用中文直接回答
 查询当前状态时需要重新查询。主线暂停前的观测与消息带时间，只用于理解问题。
 保持主线的卡片和调查记录不变，不批准或执行动作。
 问候、用法和能力介绍直接回答，不调用工具；说明主线处于待审批时旁路可以继续只读查询。"""
+
+KNOWLEDGE_MCP_GUIDE = """
+可用知识库工具：
+- knowledge_search(query, knowledge_types?, service?, top_k?) 检索业务影响、操作约束和通知流程。
+- knowledge_get_chunk(chunk_id) 回查本轮命中的块，引用前核对当前版本、权限和有效期。
+引用时注明文档 ID 和相关约束或章节。知识库参考资料不能成为现场证据或动作依据。
+查不到资料或服务不可用时，说明缺口并继续调查。
+"""
 
 TOOL_GUIDE = """可用工具：
 - prometheus_query_range(expression, lookback_seconds, step_seconds)：PromQL 区间查询；

@@ -22,6 +22,7 @@ from aiops.inspection.store import InspectionStore
 from aiops.investigation.toolbox import Toolbox
 from aiops.sessions.models import Lease
 from aiops.sessions.projection import project_text
+from aiops.tools.knowledge_mcp import KnowledgeMCPClient
 from aiops.tools.kubernetes import KubernetesRead
 from aiops.tools.prometheus import PrometheusClient
 
@@ -87,7 +88,15 @@ async def _open_io(
     settings: Settings, *, store: Store
 ) -> AsyncIterator[tuple[Toolbox, PrometheusClient]]:
     async with _open_read_clients(settings) as (kubernetes, prometheus):
-        yield Toolbox(prometheus, kubernetes, store), prometheus
+        knowledge_mcp = None
+        if settings.knowledge_mcp_url is not None:
+            token = settings.knowledge_mcp_token
+            knowledge_mcp = KnowledgeMCPClient(
+                str(settings.knowledge_mcp_url),
+                token.get_secret_value().strip() if token else "",
+                timeout_seconds=settings.knowledge_mcp_timeout_seconds,
+            )
+        yield Toolbox(prometheus, kubernetes, store, knowledge_mcp=knowledge_mcp), prometheus
 
 
 @asynccontextmanager

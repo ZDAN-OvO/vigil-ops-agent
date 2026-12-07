@@ -38,8 +38,9 @@ uv pip install --python /path/to/vigil-env/bin/python dist/vigil_aiops-0.1.0-py3
 | `VIGIL_SKILLS_DIR`、`VIGIL_RUNTIME_DIR` | 可选。覆盖内置 Skill 目录和运行时观测文件存放位置 |
 
 接入 AlertManager 时额外配置 `VIGIL_WEBHOOK_HOST`、`VIGIL_WEBHOOK_PORT` 和
-`VIGIL_WEBHOOK_TOKEN`。监听主机填实验 k3d 的具体网关地址，令牌和 AlertManager 的
-Bearer 文件使用同一值。部署方式见[实验环境](../env/README.md#8-告警入口)。
+`VIGIL_WEBHOOK_TOKEN`。Linux 宿主的监听地址使用共享网络网关，Docker Desktop
+宿主使用 `127.0.0.1`。Pod 的目标地址通过 `scripts/middleware/render_monitoring.py`
+渲染，令牌和 AlertManager 的 Bearer 文件使用同一值。部署方式见[实验环境](../env/README.md)。
 
 新装或升级后，先执行迁移，再启动新版 `vigil serve`。0014 及更早的库会添加标题来源，已有的人工和告警标题会保留。迁移后用 `vigil sessions` 和网页会话列表核对旧标题。用 `vigil admin doctor` 检查配置和内置 Skill。
 
@@ -47,6 +48,14 @@ Bearer 文件使用同一值。部署方式见[实验环境](../env/README.md#8-
 vigil admin migrate
 vigil admin doctor
 ```
+
+### 接入独立业务知识库
+
+启动独立知识库服务，导入已发布的业务资料，并从服务端获取绑定租户、角色和环境的 Bearer 令牌。把 MCP 地址和令牌填入 `.env.example` 对应的配置项。单机部署使用 `http://127.0.0.1:8095/mcp`。默认超时为 10 秒，且受调查剩余时间约束。
+
+重启使用该配置的 Vigil 进程后，主线、只读旁路和只读委派可使用 `knowledge_search` 检索，并用 `knowledge_get_chunk` 按块 ID 回查。回查会重新检查权限、版本和有效期。留空 MCP 地址可关闭这两个工具。知识库超时或不可用时，调查可继续查询现场指标。
+
+在网页会话中展开 **调查过程**，可以区分 **知识库检索** 和 **回查知识原文**。继续展开一条记录，查看检索问题、过滤条件、文档来源、章节或页码和原文片段。历史调用没有保存的问题会注明未记录；没有命中、回查被拒绝和请求失败分别显示，知识结果仅作为参考。
 
 ## 2. 对话与恢复
 
@@ -71,6 +80,7 @@ vigil admin doctor
 
 - 在运行中继续发送线索。消息先显示已排队，送达后显示实际领取它的主线或旁路以及步骤。
 - 在假设下看关联依据。点 **查看观测** 跳到采集时间、查询范围和脱敏结果。展开 **判断历史** 查看之前的状态和依据。展开 **调查过程** 查看查询和 Skill。展开一条 Skill 记录可查看该次保存的正文。
+- 调查提供业务影响或通知对象时，在会话的 **调查建议** 区域查看。重新打开同一会话可读到已保存的报告。
 - 点会话标题或 **改名**，再点 **保存** 或 **取消**。新网页会话从首条问题取名，保存人工名称后以人工名称为准。
 - 拖动两条分割线，或聚焦后用方向键调整。点 **恢复默认分栏** 重置宽度和收起状态。窄屏从 **会话** 和 **值班面板** 打开侧栏，按 Escape 可关闭。
 
@@ -80,6 +90,8 @@ vigil admin doctor
 或用 `--output stream-json` 获取逐行 JSON。最后一行始终是 `result`。数据库事件的
 `seq` 在同一会话中递增，客户端用 `session_id` 与 `seq` 去重。连接级恢复提示或本地
 结束信息用 `seq: null` 和 `persisted: false`。
+
+调查完成后，根因未确认时 `conclusion` 为 `null`。用 `advisory_summary` 读取未确认分析，用 `business_impact` 和 `notify_targets` 读取业务影响与通知对象。旧会话的结果可能缺少这些字段。用 `vigil --resume SESSION_ID --output json` 重读已完成的主线结果。
 
 | 退出码 | 含义 |
 | --- | --- |
@@ -213,3 +225,12 @@ AlertManager 入口。
 ```bash
 make web-test
 ```
+
+在独占测试库验收支付调查前，准备真实模型网关、Chrome 和独立知识库服务。知识库令牌需能读取 `vigil-shop` 环境的合成语料。构建网页后运行以下命令。
+
+```bash
+make web-build
+uv run --frozen python scripts/verify_payment_knowledge_e2e.py --mcp-url http://127.0.0.1:8095/mcp
+```
+
+脚本模拟支付失败率从 0.2% 升到 18% 的 Prometheus 区间查询，并用正常 CLI 启动调查。成功时会输出会话 ID、调查 ID 和网页截图路径。脚本核对真实 MCP 账本、支付知识引用、历史会话中的业务影响和通知对象，以及根因为 `null`、动作提案为 0 的结果。网页还会核对并截图一条真实检索和一条原文回查，文件名分别加 `-search` 和 `-chunk` 后缀。

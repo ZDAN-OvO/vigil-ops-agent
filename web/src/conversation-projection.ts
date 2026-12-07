@@ -6,6 +6,13 @@ export type MessageEvent = Extract<SessionEvent, { type: "message" }>;
 export type SkillEvent = Extract<SessionEvent, { type: "skill" }>;
 type HypothesisEvent = Extract<SessionEvent, { type: "hypothesis" }>;
 export type ResultEvent = Extract<SessionEvent, { type: "result" }>;
+
+export function hasReportDetails(event: ResultEvent, repeatedSummary?: boolean): boolean {
+  return event.status === "completed" && Boolean(
+    event.business_impact || event.notify_targets?.length ||
+    (event.conclusion === null && event.advisory_summary && !repeatedSummary),
+  );
+}
 export type EvidenceEvent = Extract<SessionEvent, { type: "evidence" }>;
 
 interface HypothesisVersion {
@@ -158,15 +165,18 @@ export function projectConversation(events: readonly SessionEvent[]) {
         rows.set(key, { key, event });
         break;
       }
-      case "result":
+      case "result": {
         if (event.turn_id && event.status !== "awaiting_approval") {
           completedTurns.add(scoped(event, ""));
         }
-        if (event.status === "failed" || event.status === "budget_exhausted" || event.delegations?.length) {
-          const repeatedSummary = !!event.turn_id && !!event.summary && assistantTexts.has(scoped(event, event.summary));
+        const summary = event.advisory_summary || event.summary;
+        const repeatedSummary = !!event.turn_id && !!summary && assistantTexts.has(scoped(event, summary));
+        if (event.status === "failed" || event.status === "budget_exhausted" || event.delegations?.length ||
+          hasReportDetails(event, repeatedSummary)) {
           rows.set(key, { key, event, repeatedSummary });
         }
         break;
+      }
       case "inspection_summary": {
         const current = inspectionRows.get(event.session_id);
         if (current) {

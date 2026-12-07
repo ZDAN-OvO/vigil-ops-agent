@@ -58,6 +58,9 @@ READY = "正在查询"
 ANSWER = "当前有 2 个副本"
 SIDE = "这是只读旁路的回复"
 FINISHED = "处置轮次继续完成"
+PAYMENT_ADVISORY = "支付失败率升至 18%，根因未确认。参考 kb-005 和 OC-005。"
+PAYMENT_IMPACT = "结账用户可能无法完成支付。"
+PAYMENT_TARGET = "支付值班组（kb-001）"
 WEB_URL = "http://127.0.0.1:8123"
 DEPLOYMENTS = call("kubernetes_list_deployments", {"selector": "app=checkout"}, "deployments")
 ASSESS = "assess_evidence"
@@ -194,6 +197,53 @@ def test_usage_failures_and_local_result(tmp_path):
     assert result["seq"] is None and result["persisted"] is False
     assert "VIGIL_DATABASE_URL" in failed.stderr
     assert _run(env, "admin", "reconcile-action", "id").returncode == 2
+
+
+def test_unconfirmed_payment_json_reopens_saved_report_and_reads_old_events(child_env):
+    env = child_env | {"CLI_TEST_MODE": "payment-report"}
+    started = _run(env, "-p", "调查支付失败率上升", "--output", "json")
+    assert started.returncode == 0, started.stderr
+    result = json.loads(started.stdout)
+    session_id = result["session_id"]
+    assert result["status"] == "completed"
+    assert result["schema_version"] == 1
+    assert result["termination_code"] == "insufficient_evidence"
+    assert result["conclusion"] is None
+    assert result["advisory_summary"] == f"{PAYMENT_ADVISORY} [已遮盖]"
+    assert result["business_impact"] == f"{PAYMENT_IMPACT} [已遮盖]"
+    assert result["notify_targets"] == [f"{PAYMENT_TARGET} [已遮盖]"]
+    assert result["cards"] == []
+    assert all(value not in started.stdout for value in PRIVATE.split())
+    [(saved,)] = _sql(
+        env,
+        "SELECT payload FROM session_events WHERE session_id = %s AND seq = %s",
+        session_id,
+        result["seq"],
+    )
+    for key in ("conclusion", "advisory_summary", "business_impact", "notify_targets"):
+        assert saved[key] == result[key]
+    reopened = _run(env, "--resume", session_id, "--output", "json")
+    assert reopened.returncode == 0, reopened.stderr
+    assert json.loads(reopened.stdout) == result
+    streamed = _stream(_run(env, "--resume", session_id, "--output", "stream-json"), 0)
+    assistant = [item for item in streamed if item.get("role") == "assistant"]
+    assert [item["text"] for item in assistant] == [result["advisory_summary"]]
+    text = _run(env, "--resume", session_id, "--output", "text")
+    assert text.returncode == 0 and PAYMENT_IMPACT in text.stdout and PAYMENT_TARGET in text.stdout
+
+    _sql(
+        env,
+        "UPDATE session_events SET payload = payload - %s::text[] "
+        "WHERE session_id = %s AND seq = %s",
+        ["conclusion", "advisory_summary", "business_impact", "notify_targets"],
+        session_id,
+        result["seq"],
+    )
+    older = _run(env, "--resume", session_id, "--output", "json")
+    assert older.returncode == 0, older.stderr
+    older_result = json.loads(older.stdout)
+    assert older_result["seq"] == result["seq"] and older_result["summary"] == result["summary"]
+    assert "conclusion" not in older_result and "notify_targets" not in older_result
 
 
 def test_once_streams_during_work_and_keeps_real_sequence(child_env, tmp_path):
@@ -1081,6 +1131,21 @@ def _child_main():
                             return super()._generate(messages, stop, run_manager, **kwargs)
 
                     driver.model = CardModel(responses=[])
+                elif mode == "payment-report":
+                    driver.model = ScriptedChatModel(
+                        responses=[
+                            call(
+                                "ReportDraft",
+                                {
+                                    "conclusion": f"{PAYMENT_ADVISORY} {PRIVATE.split()[0]}",
+                                    "root_cause_confirmed": False,
+                                    "business_impact": f"{PAYMENT_IMPACT} {PRIVATE.split()[1]}",
+                                    "notify_targets": [f"{PAYMENT_TARGET} {PRIVATE.split()[0]}"],
+                                },
+                                "payment-report",
+                            )
+                        ]
+                    )
                 else:
                     driver.model = _Model(
                         responses=[DEPLOYMENTS, AIMessage(content=f"{ANSWER} {PRIVATE}")]
