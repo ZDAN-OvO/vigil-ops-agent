@@ -36,7 +36,7 @@
 
 ```bash
 docker build -t vigil/pod-rebuild-demo:20261105-v06 faults/a01-pod-rebuild
-k3d image import vigil/pod-rebuild-demo:20261105-v06 -c vigil-lab
+docker save vigil/pod-rebuild-demo:20261105-v06 | docker exec -i k3s-1_35 ctr images import -
 ```
 
 - 基础镜像 `python:3.12-slim`。

@@ -1,0 +1,16 @@
+diff --git a/compose.yml b/compose.yml
+--- a/compose.yml
++++ b/compose.yml
+@@ -1 +1,4 @@
++include:
++  - ./vigil/k3s.compose.yml
++
+ name: windocker_middleware
+@@ -15,5 +18,5 @@
+   postgres:
+-    image: postgres:17
+-    container_name: postgres-17_10
++    image: pgvector/pgvector:0.8.7-pg17-trixie@sha256:89947206f52eac3a9df9b663df7e76987cbdc623be6576b3a524953d568700d7
++    container_name: postgres-17_12
+     restart: unless-stopped
+     environment:

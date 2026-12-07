@@ -46,7 +46,7 @@ docker build \
   -t vigil/productcatalogservice:canary-20261104 \
   src/productcatalogservice
 
-k3d image import vigil/productcatalogservice:canary-20261104 -c vigil-lab
+docker save vigil/productcatalogservice:canary-20261104 | docker exec -i k3s-1_35 ctr images import -
 ```
 
 - 镜像标签：`vigil/productcatalogservice:canary-20261104`。
@@ -90,7 +90,7 @@ kubectl rollout status deployment/productcatalogservice -n vigil-shop --timeout=
 kubectl get deploy productcatalogservice -n vigil-shop \
   -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
 kubectl get rs,pods -n vigil-shop -l app=productcatalogservice
-curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18080/
 ```
 
 同时查询 Prometheus 的 `probe_success` 和 `/api/v1/alerts`，确认探测为 0 且 `FrontendProbeFailed` 进入 firing。
@@ -114,7 +114,7 @@ kubectl rollout status deployment/productcatalogservice -n vigil-shop --timeout=
 KUBECONFIG="$HOME/.kube/vigil-lab.yaml" bash faults/f01-bad-release/repeat.sh
 ```
 
-脚本会真实修改 `vigil-shop` 中的 Deployment 并注入故障，只能在专用实验集群运行。它依赖宿主机上的 `kubectl`、`curl` 和 `python3`，默认端口 8080 用于前端 port-forward。
+脚本会真实修改 `vigil-shop` 中的 Deployment 并注入故障，只能在专用实验集群运行。它依赖宿主机上的 `kubectl`、`curl` 和 `python3`，默认端口 18080 用于前端 port-forward。
 
 脚本没有统一的 `inject/verify/cleanup` 子命令，也没有独立的 cleanup actor 记录。
 
